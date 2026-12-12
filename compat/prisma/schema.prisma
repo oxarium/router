@@ -1,0 +1,18 @@
+// Prisma 6 (Rust query engine, named prepared statements) through the
+// router in transaction mode, without `pgbouncer=true`.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model CompatPrisma {
+  id    Int    @id @default(autoincrement())
+  label String
+  n     Int
+
+  @@map("compat_prisma")
+}

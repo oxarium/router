@@ -1,0 +1,300 @@
+//! Transaction and session pooling, prepared statements, parameters, cancel.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio_postgres::NoTls;
+
+use crate::harness::{Env, TestResult, backend_pid, connect_config, ensure, err, sqlstate, user};
+
+pub async fn transaction_pooling_many_clients(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(3);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let mut tasks = Vec::new();
+    for i in 0..40 {
+        let config = h.config(&user("app", &db), &pw["app"]);
+        tasks.push(tokio::spawn(async move {
+            let mut c = connect_config(&config).await.map_err(|e| format!("connect {i}: {e}"))?;
+            let mut pids = HashSet::new();
+            for j in 0..15 {
+                let tx = c.transaction().await.map_err(|e| format!("begin: {e}"))?;
+                let name = format!("c{i}-{j}");
+                tx.execute("SELECT set_config('application_name', $1, true)", &[&name])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let row = tx
+                    .query_one("SELECT current_setting('application_name'), pg_backend_pid()", &[])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let seen: String = row.get(0);
+                if seen != name {
+                    return Err(format!("client {i} saw application_name {seen}"));
+                }
+                pids.insert(row.get::<_, i32>(1));
+                tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+            }
+            Ok::<_, String>(pids)
+        }));
+    }
+    let mut all = HashSet::new();
+    for t in tasks {
+        all.extend(t.await.map_err(|e| e.to_string())??);
+    }
+    ensure(all.len() <= 3, format!("{} server connections used, pool size 3", all.len()))?;
+    let (servers, _) = h.router.pools.get_or_create(&h.router, &db.db_ref).ok_or("no pool")?.gauges();
+    ensure(servers <= 3, format!("{servers} server connections open"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn tracked_parameters_follow_the_client(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let mut ca = h.config(&user("app", &db), &pw["app"]);
+    ca.application_name("alpha");
+    let mut cb = h.config(&user("app", &db), &pw["app"]);
+    cb.application_name("beta");
+    let a = connect_config(&ca).await.map_err(err("a"))?;
+    let b = connect_config(&cb).await.map_err(err("b"))?;
+    a.simple_query("SET TimeZone = 'Asia/Jakarta'").await.map_err(err("set"))?;
+    for _ in 0..3 {
+        for (c, want_app, want_tz) in [(&a, "alpha", "Asia/Jakarta"), (&b, "beta", "UTC")] {
+            let row = c
+                .query_one("SELECT current_setting('application_name'), current_setting('TimeZone')", &[])
+                .await
+                .map_err(err("q"))?;
+            let (app, tz): (String, String) = (row.get(0), row.get(1));
+            ensure(app == want_app, format!("application_name {app}, want {want_app}"))?;
+            if want_app == "alpha" {
+                ensure(tz == want_tz, format!("TimeZone {tz}, want {want_tz}"))?;
+            }
+        }
+    }
+    // Both ran on the single server connection.
+    ensure(backend_pid(&a).await? == backend_pid(&b).await?, "pool size 1 but two backends")?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn prepared_statements_reprepared_on_another_server(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("a"))?;
+    let mut b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    let stmt = a.prepare("SELECT $1::int + 1, pg_backend_pid()").await.map_err(err("prepare"))?;
+    let row = a.query_one(&stmt, &[&41i32]).await.map_err(err("execute"))?;
+    let (v, pid1): (i32, i32) = (row.get(0), row.get(1));
+    ensure(v == 42, format!("got {v}"))?;
+    // b holds the connection a just used (LIFO), so a gets another one.
+    let tx = b.transaction().await.map_err(err("begin"))?;
+    let held = backend_pid_tx(&tx).await?;
+    ensure(held == pid1, format!("b got {held}, a used {pid1}"))?;
+    let row = a.query_one(&stmt, &[&1i32]).await.map_err(err("execute on another server"))?;
+    let (v, pid2): (i32, i32) = (row.get(0), row.get(1));
+    ensure(v == 2, format!("got {v}"))?;
+    ensure(pid2 != pid1, "expected another server connection")?;
+    tx.commit().await.map_err(err("commit"))?;
+    // Many executions across both servers.
+    for i in 0..50 {
+        let row = a.query_one(&stmt, &[&i]).await.map_err(err("loop"))?;
+        ensure(row.get::<_, i32>(0) == i + 1, "wrong result")?;
+    }
+    // Closing the statement then preparing again works.
+    drop(stmt);
+    let stmt = a.prepare("SELECT $1::text || '!'").await.map_err(err("prepare 2"))?;
+    let s: String = a.query_one(&stmt, &[&"hi"]).await.map_err(err("exec 2"))?.get(0);
+    ensure(s == "hi!", s)?;
+    h.stop().await;
+    Ok(())
+}
+
+async fn backend_pid_tx(tx: &tokio_postgres::Transaction<'_>) -> Result<i32, String> {
+    tx.query_one("SELECT pg_backend_pid()", &[]).await.map(|r| r.get(0)).map_err(|e| e.to_string())
+}
+
+/// tokio-postgres names statements `s0`, `s1`, … in every connection; the
+/// router keeps clients' statements apart on shared servers.
+pub async fn statement_names_do_not_collide(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("a"))?;
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    let sa = a.prepare("SELECT 1::int").await.map_err(err("prepare a"))?;
+    let sb = b.prepare("SELECT 'b'::text, 2::int").await.map_err(err("prepare b"))?;
+    for _ in 0..5 {
+        let x: i32 = a.query_one(&sa, &[]).await.map_err(err("a"))?.get(0);
+        ensure(x == 1, "a")?;
+        let y: String = b.query_one(&sb, &[]).await.map_err(err("b"))?.get(0);
+        ensure(y == "b", "b")?;
+    }
+    // A failing statement in a pipeline does not leak or desync.
+    let bad = a.prepare("SELECT 1/0").await.map_err(err("prepare bad"))?;
+    let e = a.query(&bad, &[]).await.err().ok_or("division by zero succeeded")?;
+    ensure(sqlstate(&e) == "22012", sqlstate(&e))?;
+    let x: i32 = a.query_one(&sa, &[]).await.map_err(err("after error"))?.get(0);
+    ensure(x == 1, "after error")?;
+    let e = a.prepare("SELEC nonsense").await.err().ok_or("bad syntax prepared")?;
+    ensure(sqlstate(&e) == "42601", sqlstate(&e))?;
+    let y: String = b.query_one(&sb, &[]).await.map_err(err("b after a's errors"))?.get(0);
+    ensure(y == "b", "b after errors")?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn session_mode_discard_all(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let c = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("connect"))?;
+    let pid1 = backend_pid(&c).await?;
+    c.batch_execute(
+        "SET work_mem = '7MB'; CREATE TEMP TABLE tt(x int); PREPARE p AS SELECT 1; LISTEN some_channel; \
+         SELECT set_config('my.var', 'x', false);",
+    )
+    .await
+    .map_err(err("dirty the session"))?;
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("reconnect"))?;
+    ensure(backend_pid(&c).await? == pid1, "server connection was not reused")?;
+    let row = c
+        .query_one(
+            "SELECT current_setting('work_mem'), (SELECT count(*) FROM pg_prepared_statements WHERE name = 'p'), \
+             to_regclass('pg_temp.tt') IS NULL, (SELECT count(*) FROM pg_listening_channels()), \
+             current_setting('my.var', true)",
+            &[],
+        )
+        .await
+        .map_err(err("inspect"))?;
+    let (wm, prepared, no_temp, listening): (String, i64, bool, i64) = (row.get(0), row.get(1), row.get(2), row.get(3));
+    let var: Option<String> = row.get(4);
+    ensure(wm == "4MB", format!("work_mem {wm}"))?;
+    ensure(prepared == 0, "prepared statement survived")?;
+    ensure(no_temp, "temp table survived")?;
+    ensure(listening == 0, "LISTEN survived")?;
+    ensure(var.as_deref().unwrap_or("").is_empty(), format!("custom variable survived: {var:?}"))?;
+    h.stop().await;
+    Ok(())
+}
+
+async fn cancel_check(env: &Env, login: &str) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let c = h.connect(&user(login, &db), &pw[login]).await.map_err(err("connect"))?;
+    let token = c.cancel_token();
+    let started = Instant::now();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        token.cancel_query(NoTls).await
+    });
+    let e = c.simple_query("SELECT pg_sleep(20)").await.err().ok_or("pg_sleep was not cancelled")?;
+    ensure(sqlstate(&e) == "57014", format!("{login}: {}", sqlstate(&e)))?;
+    ensure(started.elapsed() < Duration::from_secs(5), format!("cancel took {:?}", started.elapsed()))?;
+    canceller.await.map_err(|e| e.to_string())?.map_err(err("cancel request"))?;
+    // The connection stays usable.
+    let v: i32 = c.query_one("SELECT 7", &[]).await.map_err(err("after cancel"))?.get(0);
+    ensure(v == 7, "after cancel")?;
+    // Also in the middle of a transaction (transaction mode keeps the server).
+    c.batch_execute("BEGIN").await.map_err(err("begin"))?;
+    let token = c.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = token.cancel_query(NoTls).await;
+    });
+    let e = c.simple_query("SELECT pg_sleep(20)").await.err().ok_or("not cancelled in a transaction")?;
+    ensure(sqlstate(&e) == "57014", sqlstate(&e))?;
+    c.batch_execute("ROLLBACK").await.map_err(err("rollback"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn cancel_in_transaction_mode(env: Arc<Env>) -> TestResult {
+    cancel_check(&env, "app").await
+}
+
+pub async fn cancel_in_session_mode(env: Arc<Env>) -> TestResult {
+    cancel_check(&env, "migration").await
+}
+
+/// A client's cancel key never cancels another client's query, even on the
+/// server connection the first client used before.
+pub async fn no_cross_client_cancel(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("a"))?;
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    let pid_a = backend_pid(&a).await?;
+    let token_a = a.cancel_token();
+    let started = Instant::now();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token_a.cancel_query(NoTls).await
+    });
+    let rows = b.query_one("SELECT pg_sleep(1.5), pg_backend_pid()", &[]).await.map_err(err("b was cancelled"))?;
+    ensure(rows.get::<_, i32>(1) == pid_a, "test setup: b on another server")?;
+    ensure(started.elapsed() >= Duration::from_millis(1400), "b finished early")?;
+    canceller.await.map_err(|e| e.to_string())?.map_err(err("cancel request"))?;
+    // A forged key (wrong secret) does nothing either: send a raw request.
+    let mut forged = tokio::net::TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    tokio::io::AsyncWriteExt::write_all(&mut forged, &oxarium_router::protocol::startup::build_cancel(1, 2))
+        .await
+        .map_err(err("write"))?;
+    let v: i32 = b.query_one("SELECT 3", &[]).await.map_err(err("b after forged cancel"))?.get(0);
+    ensure(v == 3, "b")?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn queue_timeout(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "1000")]).await?;
+    let mut a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("a"))?;
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    let tx = a.transaction().await.map_err(err("begin"))?;
+    tx.query_one("SELECT 1", &[]).await.map_err(err("hold"))?;
+    let started = Instant::now();
+    let e = b.simple_query("SELECT 1").await.err().ok_or("b got a server while the pool was full")?;
+    let waited = started.elapsed();
+    ensure(sqlstate(&e) == "53300", sqlstate(&e))?;
+    ensure((Duration::from_millis(900)..Duration::from_secs(4)).contains(&waited), format!("waited {waited:?}"))?;
+    tx.commit().await.map_err(err("commit"))?;
+    // Waiters that get a connection in time are served in order.
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let config = h.config(&user("app", &db), &pw["app"]);
+        tasks.push(tokio::spawn(async move {
+            let c = connect_config(&config).await.map_err(|e| e.to_string())?;
+            c.simple_query("SELECT pg_sleep(0.1)").await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(())
+        }));
+    }
+    for t in tasks {
+        t.await.map_err(|e| e.to_string())??;
+    }
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn idle_server_connections_close(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(3);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_SERVER_IDLE_TIMEOUT_MS", "1000")]).await?;
+    let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    c.simple_query("SELECT 1").await.map_err(err("query"))?;
+    let pool = h.router.pools.get_or_create(&h.router, &db.db_ref).ok_or("no pool")?;
+    ensure(pool.gauges().0 >= 1, "no server connection")?;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    ensure(pool.gauges().0 == 0, format!("{} server connections still open", pool.gauges().0))?;
+    // The idle client still works.
+    c.simple_query("SELECT 1").await.map_err(err("after reaping"))?;
+    h.stop().await;
+    Ok(())
+}

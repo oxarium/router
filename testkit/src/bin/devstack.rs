@@ -1,0 +1,637 @@
+//! A local stack for benchmarks and client-compatibility scripts: a
+//! Postgres 18 container, the test PKI, a fake control plane and the
+//! `oxarium-router` binary as a child process.
+//!
+//! ```text
+//! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
+//! devstack pgbench --router-bin PATH [--seconds 20] [--clients 10] [--out DIR]
+//! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
+//! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
+//! ```
+//!
+//! Everything it creates is named `oxarium-router-test-*` and removed on exit.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use oxarium_router_testkit::docker::{self, PG_IMAGE, PgContainer};
+use oxarium_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
+use oxarium_router_testkit::fakecp::FakeCp;
+use oxarium_router_testkit::pki::TestPki;
+use oxarium_router_testkit::routes::{DbSpec, Keys, LoginSpec, UpstreamSpec, new_password, new_ref};
+use tokio::process::{Child, Command};
+use tokio_postgres::NoTls;
+
+struct Args {
+    cmd: String,
+    flags: HashMap<String, String>,
+}
+
+impl Args {
+    fn parse() -> Self {
+        let mut it = std::env::args().skip(1);
+        let cmd = it.next().unwrap_or_else(|| "serve".into());
+        let mut flags = HashMap::new();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                flags.insert(name.to_owned(), it.next().unwrap_or_default());
+            }
+        }
+        Self { cmd, flags }
+    }
+
+    fn get<T: std::str::FromStr>(&self, name: &str, default: T) -> T {
+        self.flags.get(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    fn string(&self, name: &str) -> Option<String> {
+        self.flags.get(name).cloned()
+    }
+}
+
+struct Stack {
+    pg: PgContainer,
+    pg_bridge: SocketAddr,
+    pki: TestPki,
+    cp: FakeCp,
+    roles: Vec<(String, Keys)>,
+    router: Child,
+    router_pg: SocketAddr,
+    router_health: SocketAddr,
+    router_control: SocketAddr,
+    dir: PathBuf,
+}
+
+/// Waits until the router answers `/healthz`; false if it exits or takes
+/// longer than 15 s.
+async fn wait_health(router: &mut Child, addr: SocketAddr) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if health_at(addr).await.is_some() {
+            return true;
+        }
+        if !matches!(router.try_wait(), Ok(None)) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+async fn health_at(addr: SocketAddr) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n").await.ok()?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).await.ok()?;
+    let body = buf.split("\r\n\r\n").nth(1)?;
+    serde_json::from_str(body).ok()
+}
+
+/// The router child, killed on Ctrl-C and on panic (the release profile
+/// aborts on panic, so `kill_on_drop` would not run).
+static ROUTER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn kill_router() {
+    let pid = ROUTER_PID.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+fn free_port() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+impl Stack {
+    async fn start(args: &Args, pg_args: &[&str]) -> Self {
+        let router_bin = args.string("router-bin").expect("--router-bin PATH");
+        eprintln!("starting Postgres 18…");
+        let pg = PgContainer::start(pg_args).await.unwrap();
+        let pg_bridge = pg.bridge_addr().await.unwrap();
+        let mut roles = Vec::new();
+        for r in ["app", "migration", "readonly"] {
+            let keys = Keys::derive(&new_password(), 4096);
+            pg.create_role(r, &keys, "").await.unwrap();
+            roles.push((r.to_owned(), keys));
+        }
+        pg.psql("GRANT CREATE, USAGE ON SCHEMA public TO app, migration").await.unwrap();
+        let pki = TestPki::new();
+        let cp = FakeCp::start(&pki).await;
+        let dir = std::env::temp_dir().join(format!("oxarium-router-devstack-{}", std::process::id()));
+        pki.write_identity(&dir.join("identity"), &pki.service("devstack-router"));
+        // Free ports are picked before the router binds them, so another
+        // process may take one in between: retry with new ports.
+        let mut attempt = 0;
+        let (router, router_pg, router_control, router_health) = loop {
+            attempt += 1;
+            let (router_pg, router_control, router_health) = (free_port(), free_port(), free_port());
+            let mut router = Command::new(&router_bin)
+                .arg("serve")
+                .env_clear()
+                .env("OXARIUM_NODE_ID", "node-1")
+                .env("OXARIUM_INSTANCE_ID", "devstack-router")
+                .env("OXARIUM_CONTROL_PLANE_URL", cp.url())
+                .env("OXARIUM_IDENTITY_DIR", dir.join("identity"))
+                .env("OXARIUM_ROUTER_PG_LISTEN", router_pg.to_string())
+                .env("OXARIUM_ROUTER_CONTROL_LISTEN", router_control.to_string())
+                .env("OXARIUM_ROUTER_HEALTH_LISTEN", router_health.to_string())
+                .env("OXARIUM_ROUTER_LOG", args.string("router-log").unwrap_or_else(|| "warn".into()))
+                .env("OXARIUM_ROUTER_LOG_FORMAT", "text")
+                .envs(args.string("router-threads").map(|t| ("OXARIUM_ROUTER_WORKER_THREADS", t)))
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            ROUTER_PID.store(router.id().unwrap_or(0), Ordering::SeqCst);
+            if wait_health(&mut router, router_health).await {
+                break (router, router_pg, router_control, router_health);
+            }
+            ROUTER_PID.store(0, Ordering::SeqCst);
+            let _ = router.kill().await;
+            assert!(attempt < 5, "router did not become healthy");
+            eprintln!("router did not start (attempt {attempt}); retrying with other ports");
+        };
+        Self { pg, pg_bridge, pki, cp, roles, router, router_pg, router_health, router_control, dir }
+    }
+
+    async fn health(&self) -> Option<serde_json::Value> {
+        health_at(self.router_health).await
+    }
+
+    /// Waits until the router serves routes generation `g`.
+    async fn wait_generation(&self, g: u64) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.health().await.and_then(|h| h["routes_generation"].as_u64()).is_some_and(|x| x >= g) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "router did not apply generation {g}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn database(&self, pool_size: u32) -> (DbSpec, String) {
+        let pw = new_password();
+        let logins = vec![
+            LoginSpec {
+                user: "app".into(),
+                role: "app".into(),
+                mode: "transaction",
+                keys: Keys::derive(&pw, 4096),
+                expires_at: None,
+            },
+            LoginSpec {
+                user: "migration".into(),
+                role: "migration".into(),
+                mode: "session",
+                keys: Keys::derive(&pw, 4096),
+                expires_at: None,
+            },
+        ];
+        let spec = DbSpec {
+            db_ref: new_ref(),
+            status: "ready",
+            upstream: Some(UpstreamSpec {
+                instance_id: format!("inst-{}", new_ref()),
+                node_id: "node-1".into(),
+                addr: self.pg_bridge,
+                wake_url: None,
+            }),
+            pool_size,
+            max_clients: 200,
+            roles: self.roles.clone(),
+            logins,
+            role_server_keys: true,
+        };
+        (spec, pw)
+    }
+
+    fn rss_kb(&self) -> u64 {
+        let pid = self.router.id().unwrap_or(0);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// utime + stime of the router, in clock ticks.
+    fn cpu_ticks(&self) -> u64 {
+        let pid = self.router.id().unwrap_or(0);
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let after = stat.rsplit_once(')').map(|(_, a)| a).unwrap_or("");
+        let f: Vec<&str> = after.split_whitespace().collect();
+        f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+            + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+    }
+
+    async fn stop(mut self) {
+        ROUTER_PID.store(0, Ordering::SeqCst);
+        let _ = self.router.kill().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+        self.pg.remove().await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    oxarium_router_testkit::init_crypto();
+    let args = Args::parse();
+    let prefix = format!("{}{}-", docker::NAME_PREFIX, std::process::id());
+    let p = prefix.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            kill_router();
+            docker::remove_leftovers_sync(&p);
+            std::process::exit(130);
+        }
+    });
+    let p = prefix.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        kill_router();
+        docker::remove_leftovers_sync(&p);
+    }));
+    match args.cmd.as_str() {
+        "serve" => serve(&args).await,
+        "pgbench" => pgbench(&args).await,
+        "idle" => idle(&args).await,
+        "wake" => wake(&args).await,
+        other => eprintln!("unknown command {other}"),
+    }
+    docker::remove_leftovers_sync(&prefix);
+}
+
+/// Runs the stack until Ctrl-C and writes connection details as shell
+/// variables to `--env-file`.
+async fn serve(args: &Args) {
+    let stack = Stack::start(args, &["-c", "max_connections=300"]).await;
+    let (db, pw) = stack.database(args.get("pool-size", 5));
+    stack.wait_generation(stack.cp.add(db.clone())).await;
+    let vars = format!(
+        "ROUTER_HOST=127.0.0.1\nROUTER_PORT={}\nDB_REF={}\nAPP_USER=app.{}\nMIGRATION_USER=migration.{}\nPASSWORD={}\nPG_BRIDGE={}\nPG_CONTAINER={}\nROUTER_PID={}\n",
+        stack.router_pg.port(),
+        db.db_ref,
+        db.db_ref,
+        db.db_ref,
+        pw,
+        stack.pg_bridge,
+        stack.pg.name,
+        stack.router.id().unwrap_or(0)
+    );
+    if let Some(file) = args.string("env-file") {
+        std::fs::write(&file, &vars).unwrap();
+    }
+    print!("{vars}");
+    let _ = (stack.router_control, &stack.pki);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    stack.stop().await;
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len()) - 1;
+    sorted[i]
+}
+
+struct BenchResult {
+    tps: f64,
+    p50_ms: f64,
+    p99_ms: f64,
+    failed: u64,
+    /// Router CPU per transaction (router runs only).
+    router_cpu_us: f64,
+}
+
+/// Runs pgbench in the Postgres image on the host network; per-transaction
+/// latencies come from `--log`.
+async fn run_pgbench(
+    out: &std::path::Path,
+    label: &str,
+    conn: &str,
+    extra: &[&str],
+    seconds: u32,
+    clients: u32,
+) -> BenchResult {
+    let dir = out.join(label);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = format!("{}{}-pgbench-{label}", docker::NAME_PREFIX, std::process::id());
+    let mount = format!("{}:/out", dir.display());
+    let user = format!("{}:{}", host_uid(), host_gid());
+    let t = seconds.to_string();
+    let c = clients.to_string();
+    let mut a = vec![
+        "run",
+        "--rm",
+        "--name",
+        &name,
+        "--network",
+        "host",
+        "--user",
+        &user,
+        "-v",
+        &mount,
+        "-w",
+        "/out",
+        PG_IMAGE,
+        "pgbench",
+        "-n",
+        "-S",
+        "-T",
+        &t,
+        "-c",
+        &c,
+        "-j",
+        "2",
+        "-l",
+        "--log-prefix=/out/tx",
+    ];
+    a.extend_from_slice(extra);
+    a.push(conn);
+    let output = docker::docker(&a).await.unwrap_or_else(|e| panic!("pgbench {label}: {e}"));
+    std::fs::write(dir.join("pgbench.txt"), &output).unwrap();
+    let tps = output
+        .lines()
+        .find(|l| l.starts_with("tps = "))
+        .and_then(|l| l.trim_start_matches("tps = ").split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0);
+    let failed = output
+        .lines()
+        .find(|l| l.starts_with("number of failed transactions"))
+        .and_then(|l| l.split(':').nth(1)?.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0);
+    let mut lat = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("tx") {
+            for line in std::fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                if let Some(us) = line.split_whitespace().nth(2).and_then(|v| v.parse::<f64>().ok()) {
+                    lat.push(us / 1000.0);
+                }
+            }
+        }
+    }
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    BenchResult { tps, p50_ms: percentile(&lat, 0.50), p99_ms: percentile(&lat, 0.99), failed, router_cpu_us: 0.0 }
+}
+
+fn host_uid() -> String {
+    std::env::var("UID_GID").ok().and_then(|v| v.split(':').next().map(str::to_owned)).unwrap_or_else(|| "1000".into())
+}
+
+fn host_gid() -> String {
+    std::env::var("UID_GID").ok().and_then(|v| v.split(':').nth(1).map(str::to_owned)).unwrap_or_else(|| "1000".into())
+}
+
+async fn pgbench(args: &Args) {
+    let seconds = args.get("seconds", 20u32);
+    let clients = args.get("clients", 10u32);
+    let rounds = args.get("rounds", 2u32);
+    let out = PathBuf::from(args.string("out").unwrap_or_else(|| "bench/out".into()));
+    // Docker bind mounts need an absolute path.
+    std::fs::create_dir_all(&out).unwrap();
+    let out = std::fs::canonicalize(&out).unwrap();
+    let stack = Stack::start(args, &["-c", "max_connections=300", "-c", "shared_buffers=128MB"]).await;
+    let (db, pw) = stack.database(args.get("pool-size", 5));
+    stack.wait_generation(stack.cp.add(db.clone())).await;
+    let pg_pw = &stack.pg.superuser_password;
+    let direct = format!("postgresql://postgres:{pg_pw}@{}/main", stack.pg_bridge);
+    let routed = format!("postgresql://app.{}:{pw}@127.0.0.1:{}/main", db.db_ref, stack.router_pg.port());
+    eprintln!("initialising pgbench (scale 10)…");
+    let init_name = format!("{}{}-pgbench-init", docker::NAME_PREFIX, std::process::id());
+    docker::docker(&[
+        "run",
+        "--rm",
+        "--name",
+        &init_name,
+        "--network",
+        "host",
+        PG_IMAGE,
+        "pgbench",
+        "-i",
+        "-s",
+        "10",
+        "-q",
+        &direct,
+    ])
+    .await
+    .unwrap();
+    stack
+        .pg
+        .psql("GRANT SELECT ON pgbench_accounts, pgbench_branches, pgbench_tellers, pgbench_history TO app")
+        .await
+        .unwrap();
+    println!(
+        "pgbench -S, {clients} clients, -j 2, {seconds} s per run, scale 10, pool size {}; best of {rounds} rounds",
+        db.pool_size
+    );
+    println!("{:<34} {:>10} {:>9} {:>9} {:>7}", "run", "tps", "p50 ms", "p99 ms", "failed");
+    for (mode, extra) in
+        [("simple", vec!["-M", "simple"]), ("prepared", vec!["-M", "prepared"]), ("extended", vec!["-M", "extended"])]
+    {
+        let mut best_direct: Option<BenchResult> = None;
+        let mut best_routed: Option<BenchResult> = None;
+        for r in 0..rounds {
+            let d = run_pgbench(&out, &format!("direct-{mode}-{r}"), &direct, &extra, seconds, clients).await;
+            let ticks = stack.cpu_ticks();
+            let mut rt = run_pgbench(&out, &format!("router-{mode}-{r}"), &routed, &extra, seconds, clients).await;
+            // Router CPU (user + system, 10 ms ticks) per transaction: a
+            // measure of its own cost that a busy host does not inflate much.
+            let transactions = rt.tps * f64::from(seconds);
+            if transactions > 0.0 {
+                rt.router_cpu_us = (stack.cpu_ticks() - ticks) as f64 * 10_000.0 / transactions;
+            }
+            if best_direct.as_ref().is_none_or(|b| d.tps > b.tps) {
+                best_direct = Some(d);
+            }
+            if best_routed.as_ref().is_none_or(|b| rt.tps > b.tps) {
+                best_routed = Some(rt);
+            }
+        }
+        let (d, rt) = (best_direct.unwrap(), best_routed.unwrap());
+        println!(
+            "{:<34} {:>10.0} {:>9.3} {:>9.3} {:>7}",
+            format!("direct  -M {mode}"),
+            d.tps,
+            d.p50_ms,
+            d.p99_ms,
+            d.failed
+        );
+        println!(
+            "{:<34} {:>10.0} {:>9.3} {:>9.3} {:>7}",
+            format!("router  -M {mode} (transaction)"),
+            rt.tps,
+            rt.p50_ms,
+            rt.p99_ms,
+            rt.failed
+        );
+        println!(
+            "{:<34} {:>9.1}% {:>+9.3} {:>+9.3}",
+            "  router / direct, added latency",
+            rt.tps / d.tps * 100.0,
+            rt.p50_ms - d.p50_ms,
+            rt.p99_ms - d.p99_ms
+        );
+        println!("{:<34} {:>9.1} µs", "  router CPU per transaction", rt.router_cpu_us);
+    }
+    println!("router RSS after the runs: {} KiB", stack.rss_kb());
+    stack.stop().await;
+}
+
+/// Opens `--clients` idle client connections spread over `--databases`
+/// databases and measures the router's RSS and CPU.
+async fn idle(args: &Args) {
+    let clients = args.get("clients", 5000usize);
+    let databases = args.get("databases", 100usize);
+    let stack = Stack::start(args, &["-c", "max_connections=400"]).await;
+    let mut dbs = Vec::new();
+    for _ in 0..databases {
+        let (db, pw) = stack.database(5);
+        dbs.push((db.clone(), pw));
+    }
+    let g = stack.cp.update(|all| all.extend(dbs.iter().map(|(d, _)| d.clone())));
+    stack.wait_generation(g).await;
+    let rss_start = stack.rss_kb();
+    eprintln!("router RSS at start with {databases} databases: {rss_start} KiB; connecting {clients} clients…");
+    let started = Instant::now();
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for i in 0..clients {
+        let (db, pw) = dbs[i % databases].clone();
+        let port = stack.router_pg.port();
+        let sem = sem.clone();
+        tasks.push(tokio::spawn(async move {
+            let permit = sem.acquire_owned().await.unwrap();
+            let mut c = tokio_postgres::Config::new();
+            c.host("127.0.0.1").port(port).user(format!("app.{}", db.db_ref)).password(pw).dbname("main");
+            let (client, conn) = c.connect(NoTls).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client.simple_query("SELECT 1").await.unwrap();
+            drop(permit);
+            client
+        }));
+    }
+    let mut held = Vec::new();
+    for t in tasks {
+        held.push(t.await.unwrap());
+    }
+    eprintln!("{clients} clients connected in {:.1} s", started.elapsed().as_secs_f64());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let ticks0 = stack.cpu_ticks();
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let ticks = stack.cpu_ticks() - ticks0;
+    let hz = 100.0;
+    let cpu = ticks as f64 / hz / t0.elapsed().as_secs_f64() * 100.0;
+    let rss = stack.rss_kb();
+    println!("idle clients: {clients} across {databases} databases (each authenticated with SCRAM and ran one query)");
+    println!(
+        "router RSS: {:.1} MiB at start, {:.1} MiB with all clients idle",
+        rss_start as f64 / 1024.0,
+        rss as f64 / 1024.0
+    );
+    println!("router CPU while idle: {cpu:.2}% of one core over {:.0} s", t0.elapsed().as_secs_f64());
+    // Everything still works.
+    for c in held.iter().step_by(clients / 10).take(10) {
+        c.simple_query("SELECT 1").await.unwrap();
+    }
+    drop(held);
+    stack.stop().await;
+}
+
+/// The wake path with a fake agent that takes `--delay-ms` and points the
+/// router at an already running Postgres.
+async fn wake(args: &Args) {
+    let rounds = args.get("rounds", 10usize);
+    let clients = args.get("clients", 20usize);
+    let delay = Duration::from_millis(args.get("delay-ms", 400u64));
+    let stack = Stack::start(args, &["-c", "max_connections=300"]).await;
+    let target = stack.pg_bridge;
+    let wake: WakeFn = Arc::new(move |_id| {
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            WakeReply::Ready { addr: target, woke: true }
+        })
+    });
+    let agent = FakeAgent::start(&stack.pki, "node-wake", wake).await;
+    let (db, pw) = stack.database(5);
+    stack.wait_generation(stack.cp.add(db.clone())).await;
+    let mut all = Vec::new();
+    let mut calls = Vec::new();
+    for round in 0..rounds {
+        // The database "falls asleep": a new sleeping instance, an address
+        // where nothing listens.
+        let g = stack.cp.modify(&db.db_ref, |d| {
+            d.status = "sleeping";
+            d.upstream = Some(UpstreamSpec {
+                instance_id: format!("inst-sleep-{round}"),
+                node_id: agent.node_id.clone(),
+                addr: "127.0.0.1:9".parse().unwrap(),
+                wake_url: Some(agent.wake_url(&format!("inst-sleep-{round}"))),
+            });
+        });
+        stack.wait_generation(g).await;
+        agent.reset_calls();
+        let mut tasks = Vec::new();
+        for _ in 0..clients {
+            let mut c = tokio_postgres::Config::new();
+            c.host("127.0.0.1")
+                .port(stack.router_pg.port())
+                .user(format!("app.{}", db.db_ref))
+                .password(pw.clone())
+                .dbname("main");
+            tasks.push(tokio::spawn(async move {
+                let t = Instant::now();
+                let (client, conn) = c.connect(NoTls).await.map_err(|e| e.to_string())?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                client.simple_query("SELECT 1").await.map_err(|e| e.to_string())?;
+                Ok::<_, String>(t.elapsed().as_secs_f64() * 1000.0)
+            }));
+        }
+        let mut failures = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(ms) => all.push(ms),
+                Err(e) => {
+                    failures += 1;
+                    eprintln!("round {round}: client failed: {e}");
+                }
+            }
+        }
+        calls.push(agent.calls());
+        assert_eq!(failures, 0, "clients failed during a wake");
+    }
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "wake: {rounds} rounds x {clients} concurrent clients, fake agent delay {} ms, every client connected on its first attempt",
+        delay.as_millis()
+    );
+    println!("wake calls per round: {calls:?}");
+    println!(
+        "end-to-end connect+SELECT 1 during a wake: p50 {:.0} ms, p95 {:.0} ms, max {:.0} ms",
+        percentile(&all, 0.5),
+        percentile(&all, 0.95),
+        percentile(&all, 1.0)
+    );
+    drop(agent);
+    stack.stop().await;
+}

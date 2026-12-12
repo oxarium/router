@@ -1,0 +1,594 @@
+//! The routes snapshot (`GET /agent/v1/router/routes`, `database.md`).
+//!
+//! The JSON is parsed into validated, immutable [`Snapshot`]s. Secrets
+//! (ClientKeys, SCRAM keys) are decoded into wiped-on-drop buffers and the
+//! encoded strings are wiped as soon as they are decoded. A database entry
+//! that fails validation is skipped (and logged by ref); the rest of the
+//! snapshot still applies.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
+
+use data_encoding::BASE64;
+use http::Uri;
+use serde::Deserialize;
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use crate::scram::{KEY_LEN, Key, Verifier};
+
+/// How a login's clients share server connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolMode {
+    Transaction,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbStatus {
+    Provisioning,
+    Ready,
+    Sleeping,
+    Restoring,
+    Moving,
+    Failed,
+    Deleting,
+    /// A status this router version does not know: treated as unavailable.
+    Unknown,
+}
+
+impl DbStatus {
+    fn parse(s: &str) -> Self {
+        match s {
+            "provisioning" => Self::Provisioning,
+            "ready" => Self::Ready,
+            "sleeping" => Self::Sleeping,
+            "restoring" => Self::Restoring,
+            "moving" => Self::Moving,
+            "failed" => Self::Failed,
+            "deleting" => Self::Deleting,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Ready => "ready",
+            Self::Sleeping => "sleeping",
+            Self::Restoring => "restoring",
+            Self::Moving => "moving",
+            Self::Failed => "failed",
+            Self::Deleting => "deleting",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Where a database runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    pub instance_id: String,
+    pub node_id: String,
+    pub addr: SocketAddr,
+    pub wake: Option<WakeTarget>,
+}
+
+/// The agent's wake endpoint for this instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTarget {
+    pub host: IpAddr,
+    pub port: u16,
+    pub path: String,
+}
+
+/// Upstream credentials of one role: its ClientKey (and, if the control
+/// plane provides it, its ServerKey to authenticate the server).
+pub struct RoleCreds {
+    pub client_key: Key,
+    pub server_key: Option<Key>,
+}
+
+/// A login clients may use: `<user>.<ref>`.
+#[derive(Debug)]
+pub struct Login {
+    pub user: String,
+    pub role: String,
+    pub mode: PoolMode,
+    pub verifier: Verifier,
+    pub expires_at: Option<SystemTime>,
+}
+
+impl Login {
+    pub fn is_session_login(&self) -> bool {
+        self.user.starts_with("s_")
+    }
+
+    pub fn expired(&self, now: SystemTime) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
+    }
+}
+
+pub struct DbRoute {
+    pub db_ref: String,
+    pub database_id: String,
+    pub status: DbStatus,
+    pub upstream: Option<Upstream>,
+    pub pool_size: usize,
+    pub max_clients: usize,
+    pub roles: HashMap<String, RoleCreds>,
+    pub logins: HashMap<String, Arc<Login>>,
+}
+
+impl std::fmt::Debug for DbRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbRoute")
+            .field("ref", &self.db_ref)
+            .field("status", &self.status)
+            .field("upstream", &self.upstream)
+            .field("pool_size", &self.pool_size)
+            .field("max_clients", &self.max_clients)
+            .field("roles", &self.roles.keys().collect::<Vec<_>>())
+            .field("logins", &self.logins.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub generation: u64,
+    pub databases: HashMap<String, Arc<DbRoute>>,
+    /// Shared secret for fake-verifier salts, if the control plane sends one
+    /// (see SECURITY.md, "Enumeration").
+    pub mock_secret: Option<Zeroizing<[u8; KEY_LEN]>>,
+}
+
+impl Snapshot {
+    /// The earliest `expires_at` of any login, for the expiry timer.
+    pub fn next_expiry(&self) -> Option<SystemTime> {
+        self.databases.values().flat_map(|d| d.logins.values()).filter_map(|l| l.expires_at).min()
+    }
+}
+
+// ---- wire format -------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RawSnapshot {
+    generation: u64,
+    databases: Vec<serde_json::Value>,
+    #[serde(default)]
+    scram_mock_secret: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawDatabase {
+    #[serde(rename = "ref")]
+    db_ref: String,
+    #[serde(default)]
+    database_id: String,
+    status: String,
+    upstream: Option<RawUpstream>,
+    pool: RawPool,
+    #[serde(default)]
+    roles: HashMap<String, RawRole>,
+    #[serde(default)]
+    logins: Vec<RawLogin>,
+}
+
+#[derive(Deserialize)]
+struct RawUpstream {
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    node_id: String,
+    address: String,
+    port: u16,
+    #[serde(default)]
+    wake_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPool {
+    size: u32,
+    max_clients: u32,
+}
+
+#[derive(Deserialize)]
+struct RawRole {
+    client_key: Zeroizing<String>,
+    #[serde(default)]
+    server_key: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawLogin {
+    user: String,
+    role: String,
+    #[serde(default)]
+    mode: Option<String>,
+    scram: RawScram,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawScram {
+    iterations: u32,
+    salt: String,
+    stored_key: Zeroizing<String>,
+    server_key: Zeroizing<String>,
+}
+
+/// Why a snapshot (or one database in it) was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteError(pub String);
+
+impl std::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RouteError {}
+
+fn err(msg: impl Into<String>) -> RouteError {
+    RouteError(msg.into())
+}
+
+/// `ref`: 14 characters `[a-z0-9]`, starting with a letter.
+pub fn valid_ref(r: &str) -> bool {
+    r.len() == 14
+        && r.as_bytes()[0].is_ascii_lowercase()
+        && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Login and role names: `[a-z0-9_]`, 1–63 bytes, starting with a letter.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.as_bytes()[0].is_ascii_lowercase()
+        && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn valid_role(r: &str) -> bool {
+    matches!(r, "app" | "migration" | "readonly") || r.strip_prefix("project_").is_some_and(valid_ref)
+}
+
+fn decode_key(field: &str, b64: &str) -> Result<Key, RouteError> {
+    let raw = Zeroizing::new(BASE64.decode(b64.as_bytes()).map_err(|_| err(format!("{field}: invalid base64")))?);
+    if raw.len() != KEY_LEN {
+        return Err(err(format!("{field}: expected {KEY_LEN} bytes")));
+    }
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(&raw);
+    Ok(key)
+}
+
+fn parse_wake_url(url: &str) -> Result<WakeTarget, RouteError> {
+    let uri: Uri = url.parse().map_err(|_| err("wake_url: invalid URL"))?;
+    if uri.scheme_str() != Some("https") {
+        return Err(err("wake_url: must be https"));
+    }
+    let host = uri.host().ok_or_else(|| err("wake_url: missing host"))?;
+    let host: IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map_err(|_| err("wake_url: host must be an IP address"))?;
+    let port = uri.port_u16().unwrap_or(443);
+    let path = uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
+    Ok(WakeTarget { host, port, path })
+}
+
+fn default_mode(user: &str, role: &str) -> PoolMode {
+    if user.starts_with("s_") || role == "migration" || role == "readonly" {
+        PoolMode::Session
+    } else {
+        PoolMode::Transaction
+    }
+}
+
+fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
+    if !valid_ref(&raw.db_ref) {
+        return Err(err("invalid ref"));
+    }
+    let upstream = match raw.upstream {
+        None => None,
+        Some(u) => {
+            let ip: IpAddr = u.address.parse().map_err(|_| err("upstream.address must be an IP address"))?;
+            if u.port == 0 {
+                return Err(err("upstream.port must be positive"));
+            }
+            let wake = u.wake_url.as_deref().map(parse_wake_url).transpose()?;
+            Some(Upstream { instance_id: u.instance_id, node_id: u.node_id, addr: SocketAddr::new(ip, u.port), wake })
+        }
+    };
+    if raw.pool.size == 0 || raw.pool.size > 1000 || raw.pool.max_clients == 0 || raw.pool.max_clients > 100_000 {
+        return Err(err("pool sizes out of range"));
+    }
+    let mut roles = HashMap::with_capacity(raw.roles.len());
+    for (name, r) in raw.roles {
+        if !valid_role(&name) {
+            return Err(err("invalid role name"));
+        }
+        let client_key = decode_key("client_key", &r.client_key)?;
+        let server_key = r.server_key.as_deref().map(|k| decode_key("server_key", k)).transpose()?;
+        roles.insert(name, RoleCreds { client_key, server_key });
+    }
+    let mut logins = HashMap::with_capacity(raw.logins.len());
+    for l in raw.logins {
+        if !valid_name(&l.user) || !valid_role(&l.role) {
+            return Err(err("invalid login or role name"));
+        }
+        let mode = match l.mode.as_deref() {
+            Some("transaction") => PoolMode::Transaction,
+            Some("session") => PoolMode::Session,
+            Some(_) | None => default_mode(&l.user, &l.role),
+        };
+        if l.scram.iterations == 0 {
+            return Err(err("scram.iterations must be positive"));
+        }
+        let salt = BASE64.decode(l.scram.salt.as_bytes()).map_err(|_| err("scram.salt: invalid base64"))?;
+        if salt.is_empty() || salt.len() > 64 {
+            return Err(err("scram.salt: invalid length"));
+        }
+        let verifier = Verifier {
+            iterations: l.scram.iterations,
+            salt,
+            stored_key: decode_key("stored_key", &l.scram.stored_key)?,
+            server_key: decode_key("server_key", &l.scram.server_key)?,
+        };
+        let expires_at = match l.expires_at {
+            None => None,
+            Some(t) => {
+                let t = time::OffsetDateTime::parse(&t, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| err("expires_at: invalid RFC 3339 time"))?;
+                Some(SystemTime::from(t))
+            }
+        };
+        let login = Login { user: l.user.clone(), role: l.role, mode, verifier, expires_at };
+        logins.insert(l.user, Arc::new(login));
+    }
+    Ok(DbRoute {
+        db_ref: raw.db_ref,
+        database_id: raw.database_id,
+        status: DbStatus::parse(&raw.status),
+        upstream,
+        pool_size: raw.pool.size as usize,
+        max_clients: raw.pool.max_clients as usize,
+        roles,
+        logins,
+    })
+}
+
+/// Parses a snapshot. Returns it with the refs of skipped (invalid)
+/// databases.
+pub fn parse_snapshot(body: &[u8]) -> Result<(Snapshot, Vec<String>), RouteError> {
+    let raw: RawSnapshot = serde_json::from_slice(body).map_err(|e| err(format!("invalid routes JSON: {e}")))?;
+    let mut databases = HashMap::with_capacity(raw.databases.len());
+    let mut skipped = Vec::new();
+    for value in raw.databases {
+        let label = value
+            .get("ref")
+            .and_then(|r| r.as_str())
+            .filter(|r| valid_ref(r))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "<invalid>".to_owned());
+        let db = serde_json::from_value::<RawDatabase>(value).map_err(|e| err(e.to_string())).and_then(parse_database);
+        match db {
+            Ok(db) => {
+                if databases.contains_key(&db.db_ref) {
+                    skipped.push(db.db_ref.clone());
+                    continue;
+                }
+                databases.insert(db.db_ref.clone(), Arc::new(db));
+            }
+            Err(e) => {
+                tracing::warn!(db_ref = %label, error = %e, "skipping an invalid database in the routes snapshot");
+                skipped.push(label);
+            }
+        }
+    }
+    let mock_secret = match raw.scram_mock_secret {
+        None => None,
+        Some(s) => {
+            let raw =
+                Zeroizing::new(BASE64.decode(s.as_bytes()).map_err(|_| err("scram_mock_secret: invalid base64"))?);
+            if raw.len() < 16 {
+                return Err(err("scram_mock_secret: too short"));
+            }
+            Some(Zeroizing::new(crate::scram::sha256(&raw)))
+        }
+    };
+    Ok((Snapshot { generation: raw.generation, databases, mock_secret }, skipped))
+}
+
+// ---- the store -------------------------------------------------------------------
+
+/// The current snapshot, shared by every session, and a change signal.
+pub struct RouteStore {
+    current: RwLock<Arc<Snapshot>>,
+    changed: watch::Sender<u64>,
+    received: std::sync::atomic::AtomicBool,
+}
+
+impl Default for RouteStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteStore {
+    pub fn new() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            current: RwLock::new(Arc::new(Snapshot::default())),
+            changed,
+            received: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        match self.current.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn get(&self, db_ref: &str) -> Option<Arc<DbRoute>> {
+        self.snapshot().databases.get(db_ref).cloned()
+    }
+
+    /// Whether any snapshot has been received since start.
+    pub fn has_snapshot(&self) -> bool {
+        self.received.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Replaces the snapshot and wakes every waiter. Returns the previous one.
+    pub fn replace(&self, snapshot: Snapshot) -> Arc<Snapshot> {
+        self.replace_then(snapshot, |_| {})
+    }
+
+    /// Replaces the snapshot, runs `apply` with it (the pools take their
+    /// new routes), and only then wakes waiters, so a woken waiter sees the
+    /// change everywhere.
+    pub fn replace_then(&self, snapshot: Snapshot, apply: impl FnOnce(&Arc<Snapshot>)) -> Arc<Snapshot> {
+        let generation = snapshot.generation;
+        let next = Arc::new(snapshot);
+        let prev = match self.current.write() {
+            Ok(mut g) => std::mem::replace(&mut *g, next.clone()),
+            Err(poisoned) => std::mem::replace(&mut *poisoned.into_inner(), next.clone()),
+        };
+        self.received.store(true, std::sync::atomic::Ordering::Release);
+        apply(&next);
+        self.changed.send_modify(|g| *g = generation.max(g.wrapping_add(1)));
+        prev
+    }
+
+    /// A receiver that resolves on every replacement.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_b64(b: u8) -> String {
+        BASE64.encode(&[b; 32])
+    }
+
+    fn sample() -> String {
+        serde_json::json!({
+            "generation": 118,
+            "databases": [{
+                "ref": "k3x9p2m7q4r8tz",
+                "database_id": "0193",
+                "status": "ready",
+                "upstream": { "instance_id": "i1", "node_id": "n1", "address": "10.96.7.12", "port": 5432,
+                              "wake_url": "https://10.90.0.7:8491/node/v1/instances/i1/wake" },
+                "pool": { "size": 5, "max_clients": 200 },
+                "roles": { "app": { "client_key": key_b64(1) }, "migration": { "client_key": key_b64(2) },
+                           "readonly": { "client_key": key_b64(3) } },
+                "logins": [
+                    { "user": "app", "role": "app", "mode": "transaction",
+                      "scram": { "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                                 "stored_key": key_b64(4), "server_key": key_b64(5) }, "expires_at": null },
+                    { "user": "s_7hq2m4xk", "role": "migration", "mode": "session",
+                      "scram": { "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                                 "stored_key": key_b64(6), "server_key": key_b64(7) },
+                      "expires_at": "2020-01-01T00:00:00Z" }
+                ]
+            }, {
+                "ref": "bad ref",
+                "status": "ready", "upstream": null, "pool": { "size": 5, "max_clients": 200 }
+            }, {
+                "ref": "aaaaaaaaaaaaaa", "status": "restoring", "upstream": null,
+                "pool": { "size": 15, "max_clients": 200 }, "roles": {}, "logins": []
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parses_the_contract_example() {
+        let (snap, skipped) = parse_snapshot(sample().as_bytes()).unwrap();
+        assert_eq!(snap.generation, 118);
+        assert_eq!(skipped, vec!["<invalid>".to_owned()]);
+        let db = snap.databases.get("k3x9p2m7q4r8tz").unwrap();
+        assert_eq!(db.status, DbStatus::Ready);
+        let up = db.upstream.as_ref().unwrap();
+        assert_eq!(up.addr, "10.96.7.12:5432".parse().unwrap());
+        let wake = up.wake.as_ref().unwrap();
+        assert_eq!(wake.host, "10.90.0.7".parse::<IpAddr>().unwrap());
+        assert_eq!(wake.port, 8491);
+        assert_eq!(wake.path, "/node/v1/instances/i1/wake");
+        assert_eq!(db.pool_size, 5);
+        assert_eq!(*db.roles["app"].client_key, [1u8; 32]);
+        let app = &db.logins["app"];
+        assert_eq!(app.mode, PoolMode::Transaction);
+        assert!(app.expires_at.is_none());
+        let s = &db.logins["s_7hq2m4xk"];
+        assert!(s.is_session_login());
+        assert_eq!(s.mode, PoolMode::Session);
+        assert!(s.expired(SystemTime::now()));
+        assert_eq!(snap.next_expiry(), s.expires_at);
+        let restoring = snap.databases.get("aaaaaaaaaaaaaa").unwrap();
+        assert_eq!(restoring.status, DbStatus::Restoring);
+        assert!(restoring.upstream.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_entries() {
+        let bad_key = serde_json::json!({
+            "generation": 1,
+            "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                "pool": { "size": 5, "max_clients": 200 }, "roles": { "app": { "client_key": "AAAA" } } }]
+        });
+        let (snap, skipped) = parse_snapshot(bad_key.to_string().as_bytes()).unwrap();
+        assert!(snap.databases.is_empty());
+        assert_eq!(skipped, vec!["k3x9p2m7q4r8tz".to_owned()]);
+
+        let hostname = serde_json::json!({
+            "generation": 1,
+            "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready",
+                "upstream": { "address": "db.example.com", "port": 5432 },
+                "pool": { "size": 5, "max_clients": 200 } }]
+        });
+        let (snap, _) = parse_snapshot(hostname.to_string().as_bytes()).unwrap();
+        assert!(snap.databases.is_empty());
+        assert!(parse_snapshot(b"{").is_err());
+        assert!(parse_snapshot(b"{\"generation\": 1}").is_err());
+    }
+
+    #[test]
+    fn names() {
+        assert!(valid_ref("k3x9p2m7q4r8tz"));
+        assert!(!valid_ref("3x9p2m7q4r8tzk"));
+        assert!(!valid_ref("k3x9p2m7q4r8t"));
+        assert!(!valid_ref("K3X9P2M7Q4R8TZ"));
+        assert!(valid_role("project_k3x9p2m7q4r8tz"));
+        assert!(!valid_role("postgres"));
+        assert!(valid_name("s_7hq2m4xk"));
+        assert!(!valid_name("a.b"));
+        assert_eq!(default_mode("s_x", "app"), PoolMode::Session);
+        assert_eq!(default_mode("app", "app"), PoolMode::Transaction);
+        assert_eq!(default_mode("project_k3x9p2m7q4r8tz", "project_k3x9p2m7q4r8tz"), PoolMode::Transaction);
+    }
+
+    #[test]
+    fn store_notifies() {
+        let store = RouteStore::new();
+        let mut rx = store.subscribe();
+        assert!(!store.has_snapshot());
+        let (snap, _) = parse_snapshot(sample().as_bytes()).unwrap();
+        store.replace(snap);
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        assert!(store.has_snapshot());
+        assert!(store.get("k3x9p2m7q4r8tz").is_some());
+    }
+}

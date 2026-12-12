@@ -1,0 +1,316 @@
+//! Disconnects, timeouts, limits, route changes, expiry, reports.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::harness::{
+    Env, TestResult, backend_pid, connect_config, connect_with_task, ensure, err, error_code, read_messages, sqlstate,
+    user,
+};
+use oxarium_router_testkit::routes::{Keys, LoginSpec, new_password};
+
+pub async fn disconnect_mid_transaction_rolls_back(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let tag = format!("mid-txn-{}", db.db_ref);
+    for login in ["app", "migration"] {
+        let config = h.config(&user(login, &db), &pw[login]);
+        let (a, task) = connect_with_task(&config).await.map_err(err("a"))?;
+        a.batch_execute("BEGIN").await.map_err(err("begin"))?;
+        a.execute("INSERT INTO router_t (tag, x) VALUES ($1, 1)", &[&tag]).await.map_err(err("insert"))?;
+        let pid = backend_pid(&a).await?;
+        // Drop the socket without Terminate.
+        task.abort();
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = h.connect(&user(login, &db), &pw[login]).await.map_err(err("b"))?;
+        // One simple query: a fresh implicit transaction has no xid yet.
+        let rows = b
+            .simple_query(&format!(
+                "SELECT count(*), pg_backend_pid(), pg_current_xact_id_if_assigned() IS NULL FROM router_t WHERE tag = '{tag}'"
+            ))
+            .await
+            .map_err(err("count"))?;
+        let row = rows
+            .iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
+                _ => None,
+            })
+            .ok_or("no row")?;
+        let n: i64 = row.get(0).unwrap_or("").parse().map_err(err("count"))?;
+        let pid_b: i32 = row.get(1).unwrap_or("").parse().map_err(err("pid"))?;
+        let fresh_txn = row.get(2) == Some("t");
+        ensure(n == 0, format!("{login}: uncommitted row visible"))?;
+        ensure(fresh_txn, format!("{login}: the server connection was still in the old transaction"))?;
+        if login == "app" {
+            ensure(pid_b == pid, format!("{login}: the clean server connection was not reused"))?;
+        }
+    }
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn disconnect_mid_query_discards(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let config = h.config(&user("app", &db), &pw["app"]);
+    let (a, task) = connect_with_task(&config).await.map_err(err("a"))?;
+    let pid = backend_pid(&a).await?;
+    let query = tokio::spawn(async move { a.simple_query("SELECT pg_sleep(30)").await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    task.abort();
+    query.abort();
+    let started = Instant::now();
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    let pid_b = backend_pid(&b).await?;
+    ensure(started.elapsed() < Duration::from_secs(5), format!("b waited {:?}", started.elapsed()))?;
+    ensure(pid_b != pid, "the busy server connection was handed out again")?;
+    // The old backend's query was cancelled.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let busy = env
+        .pg
+        .psql(&format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid} AND query LIKE '%pg_sleep(30)%' AND state = 'active'"))
+        .await?;
+    ensure(busy == "0", "the abandoned query is still running")?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn slow_auth_timeout(env: Arc<Env>) -> TestResult {
+    let h = env.router(&[("OXARIUM_ROUTER_AUTH_TIMEOUT_MS", "1000")]).await?;
+    // Silent client.
+    let started = Instant::now();
+    let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    let msgs = read_messages(&mut s, Duration::from_secs(5)).await;
+    let t = started.elapsed();
+    ensure((Duration::from_millis(900)..Duration::from_secs(3)).contains(&t), format!("closed after {t:?}"))?;
+    ensure(msgs.first().is_some_and(|(tag, b)| *tag == b'E' && error_code(b) == "08P01"), format!("{msgs:?}"))?;
+    // A client that starts SCRAM and stalls.
+    let (db, _) = env.database(1);
+    env.cp.add(db.clone());
+    h.wait_generation(env.cp.generation()).await?;
+    let started = Instant::now();
+    let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    let u = user("app", &db);
+    s.write_all(&oxarium_router::protocol::startup::build_startup(&[("user", &u), ("database", "main")]))
+        .await
+        .map_err(err("startup"))?;
+    let msgs = read_messages(&mut s, Duration::from_secs(5)).await;
+    let t = started.elapsed();
+    ensure(msgs.first().is_some_and(|(tag, _)| *tag == b'R'), "no SASL request")?;
+    ensure(msgs.last().is_some_and(|(tag, b)| *tag == b'E' && error_code(b) == "08P01"), format!("{msgs:?}"))?;
+    ensure(t < Duration::from_secs(3), format!("closed after {t:?}"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn oversize_startup(env: Arc<Env>) -> TestResult {
+    let h = env.router(&[]).await?;
+    let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    let mut big = Vec::new();
+    big.extend_from_slice(&20_000u32.to_be_bytes());
+    big.extend_from_slice(&196608u32.to_be_bytes());
+    s.write_all(&big).await.map_err(err("write"))?;
+    let msgs = read_messages(&mut s, Duration::from_secs(3)).await;
+    ensure(msgs.first().is_some_and(|(t, b)| *t == b'E' && error_code(b) == "08P01"), format!("{msgs:?}"))?;
+    // Garbage length.
+    let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    s.write_all(&[0xff, 0xff, 0xff, 0xff, 0, 3, 0, 0]).await.map_err(err("write"))?;
+    let msgs = read_messages(&mut s, Duration::from_secs(3)).await;
+    ensure(msgs.first().is_some_and(|(t, _)| *t == b'E'), format!("{msgs:?}"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn oversize_message_and_large_streams(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_MAX_MESSAGE_BYTES", "1048576")]).await?;
+    let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    // 600 KiB query (streamed through) and 600 KiB bind parameter (held).
+    let literal = "x".repeat(600 * 1024);
+    let rows = c.simple_query(&format!("SELECT length('{literal}')")).await.map_err(err("large query"))?;
+    let n = rows.iter().find_map(|m| match m {
+        tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+        _ => None,
+    });
+    ensure(n.as_deref() == Some("614400"), format!("{n:?}"))?;
+    let len: i32 = c.query_one("SELECT length($1::text)", &[&literal]).await.map_err(err("large bind"))?.get(0);
+    ensure(len == 614_400, format!("{len}"))?;
+    // Large result (streamed back).
+    let big: String = c.query_one("SELECT repeat('y', 3000000)", &[]).await.map_err(err("large row"))?.get(0);
+    ensure(big.len() == 3_000_000, "large row")?;
+    // Over the limit: the router closes the connection.
+    let huge = "z".repeat(1200 * 1024);
+    let e = c.simple_query(&format!("SELECT '{huge}'")).await.err().ok_or("oversize message accepted")?;
+    ensure(sqlstate(&e) == "08P01" || c.is_closed(), sqlstate(&e).to_string())?;
+    // Others are unaffected.
+    let d = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("second client"))?;
+    d.simple_query("SELECT 1").await.map_err(err("second client query"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn control_plane_down_keeps_snapshot(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    env.cp.set_down(true);
+    // A change makes the held poll return 503.
+    let (other, _) = env.database(1);
+    env.cp.add(other.clone());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let c = h.connect(&user("app", &db), &pw["app"]).await;
+    env.cp.set_down(false);
+    let c = c.map_err(err("connect while the control plane is down"))?;
+    c.simple_query("SELECT 1").await.map_err(err("query"))?;
+    // It catches up after the outage (backoff starts at 1 s).
+    h.wait_generation(env.cp.generation()).await?;
+    ensure(h.router.routes.get(&other.db_ref).is_some(), "new database missing after recovery")?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn routes_update_while_connected(env: Arc<Env>) -> TestResult {
+    let (mut db, pw) = env.database(2);
+    let extra_pw = new_password();
+    db.logins.push(LoginSpec {
+        user: "extra".into(),
+        role: "app".into(),
+        mode: "transaction",
+        keys: Keys::derive(&extra_pw, 4096),
+        expires_at: None,
+    });
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("app"))?;
+    let x = h.connect(&user("extra", &db), &extra_pw).await.map_err(err("extra"))?;
+    // New password for `app`, `extra` removed, pool resized.
+    let new_pw = new_password();
+    let generation = env.cp.modify(&db.db_ref, |d| {
+        d.pool_size = 4;
+        d.logins.retain(|l| l.user != "extra");
+        if let Some(l) = d.logins.iter_mut().find(|l| l.user == "app") {
+            l.keys = Keys::derive(&new_pw, 4096);
+        }
+    });
+    h.wait_generation(generation).await?;
+    a.simple_query("SELECT 1").await.map_err(err("existing client after the change"))?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = x.simple_query("SELECT 1").await.err().ok_or("removed login still connected")?;
+    ensure(sqlstate(&e) == "57P01" || x.is_closed(), sqlstate(&e))?;
+    let e = h.connect(&user("app", &db), &pw["app"]).await.err().ok_or("old password accepted")?;
+    ensure(sqlstate(&e) == "28P01", sqlstate(&e))?;
+    let c = h.connect(&user("app", &db), &new_pw).await.map_err(err("new password"))?;
+    c.simple_query("SELECT 1").await.map_err(err("query"))?;
+    // Database removed: sessions end.
+    let generation = env.cp.remove(&db.db_ref);
+    h.wait_generation(generation).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = c.simple_query("SELECT 1").await.err().ok_or("client of a removed database still connected")?;
+    ensure(sqlstate(&e) == "57P01" || c.is_closed(), sqlstate(&e))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn session_expiry(env: Arc<Env>) -> TestResult {
+    let (mut db, _) = env.database(2);
+    let pw = new_password();
+    let expires = time::OffsetDateTime::now_utc() + time::Duration::seconds(3);
+    db.logins.push(LoginSpec {
+        user: "s_7hq2m4xk".into(),
+        role: "migration".into(),
+        mode: "session",
+        keys: Keys::derive(&pw, 4096),
+        expires_at: Some(expires.replace_nanosecond(0).map_err(|e| e.to_string())?),
+    });
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let c = h.connect(&user("s_7hq2m4xk", &db), &pw).await.map_err(err("connect before expiry"))?;
+    let who: String = c.query_one("SELECT current_user::text", &[]).await.map_err(err("query"))?.get(0);
+    ensure(who == "migration", who)?;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let e = c.simple_query("SELECT 1").await.err().ok_or("session survived its login's expiry")?;
+    ensure(sqlstate(&e) == "57P01" || c.is_closed(), sqlstate(&e))?;
+    let e = h.connect(&user("s_7hq2m4xk", &db), &pw).await.err().ok_or("expired login accepted")?;
+    ensure(sqlstate(&e) == "28P01", sqlstate(&e))?;
+    h.stop().await;
+    Ok(())
+}
+
+/// A database moved to another instance: session clients on the old one
+/// are ended, transaction clients continue on the new upstream.
+pub async fn upstream_change_ends_session_clients(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(3);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let app = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("app"))?;
+    let mig = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("migration"))?;
+    app.simple_query("SELECT 1").await.map_err(err("app"))?;
+    let generation = env.cp.modify(&db.db_ref, |d| {
+        if let Some(u) = d.upstream.as_mut() {
+            u.instance_id = format!("{}-moved", u.instance_id);
+        }
+    });
+    h.wait_generation(generation).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = mig.simple_query("SELECT 1").await.err().ok_or("session client survived the move")?;
+    ensure(sqlstate(&e) == "57P01" || mig.is_closed(), sqlstate(&e))?;
+    app.simple_query("SELECT 1").await.map_err(err("transaction client after the move"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn reports_and_health(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    c.simple_query("SELECT 1").await.map_err(err("query"))?;
+    let _ = h.connect(&user("app", &db), "wrong").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = loop {
+        let found = env.cp.reports().into_iter().rev().find_map(|r| {
+            r["databases"].as_array()?.iter().find(|d| d["ref"] == db.db_ref.as_str() && d["clients"] == 1).cloned()
+        });
+        if let Some(r) = found {
+            break r;
+        }
+        if Instant::now() > deadline {
+            return Err("no report with the client".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    ensure(report["server_connections"].as_u64().is_some_and(|n| n >= 1), format!("{report}"))?;
+    ensure(report["wakes"]["count"].is_u64(), format!("{report}"))?;
+    let all = env.cp.reports();
+    ensure(all.iter().all(|r| r["router_version"].is_string()), "router_version missing")?;
+    let errors: u64 = all
+        .iter()
+        .filter_map(|r| r["databases"].as_array())
+        .flatten()
+        .filter(|d| d["ref"] == db.db_ref.as_str())
+        .filter_map(|d| d["errors"].as_u64())
+        .sum();
+    ensure(errors >= 1, "the failed login was not counted")?;
+    ensure(
+        env.cp.client_uris().iter().any(|u| u.starts_with("urn:oxarium:service:db-router:")),
+        "service cert not used",
+    )?;
+    // Health endpoint.
+    let mut s = TcpStream::connect(h.health).await.map_err(err("health"))?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n").await.map_err(err("write"))?;
+    let mut body = String::new();
+    s.read_to_string(&mut body).await.map_err(err("read"))?;
+    ensure(body.starts_with("HTTP/1.1 200 ") && body.contains("\"routes_loaded\":true"), body)?;
+    drop(c);
+    h.stop().await;
+    let _ = connect_config;
+    Ok(())
+}

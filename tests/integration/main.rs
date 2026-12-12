@@ -1,0 +1,138 @@
+//! Integration tests against a real Postgres 18 (Docker), a fake control
+//! plane over mTLS and a fake agent wake endpoint.
+//!
+//! `cargo test --test integration [-- <name filter>...]`. Containers are
+//! named `oxarium-router-test-<pid>-<n>` and removed at the end of the run,
+//! also when a test fails or the run is interrupted. Set
+//! `OXARIUM_TEST_LOG=debug` to see the router's logs.
+
+// A test binary (custom harness): panics and output are how it reports.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout, clippy::print_stderr)]
+
+mod auth;
+mod control;
+mod harness;
+mod pooling;
+mod robustness;
+mod wake;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use harness::{Env, TestResult};
+
+type TestFn = fn(Arc<Env>) -> Pin<Box<dyn Future<Output = TestResult> + Send>>;
+
+macro_rules! tests {
+    ($($path:path),* $(,)?) => {
+        vec![$((stringify!($path), (|env| Box::pin($path(env))) as TestFn)),*]
+    };
+}
+
+fn all_tests() -> Vec<(&'static str, TestFn)> {
+    tests![
+        auth::scram_success_and_failure,
+        auth::enumeration_resistance,
+        auth::unknown_database_and_options,
+        auth::ssl_and_gss_requests_are_declined,
+        auth::per_database_client_cap,
+        pooling::transaction_pooling_many_clients,
+        pooling::tracked_parameters_follow_the_client,
+        pooling::prepared_statements_reprepared_on_another_server,
+        pooling::statement_names_do_not_collide,
+        pooling::session_mode_discard_all,
+        pooling::cancel_in_transaction_mode,
+        pooling::cancel_in_session_mode,
+        pooling::no_cross_client_cancel,
+        pooling::queue_timeout,
+        pooling::idle_server_connections_close,
+        robustness::disconnect_mid_transaction_rolls_back,
+        robustness::disconnect_mid_query_discards,
+        robustness::slow_auth_timeout,
+        robustness::oversize_startup,
+        robustness::oversize_message_and_large_streams,
+        robustness::control_plane_down_keeps_snapshot,
+        robustness::routes_update_while_connected,
+        robustness::session_expiry,
+        robustness::upstream_change_ends_session_clients,
+        robustness::reports_and_health,
+        control::trusted_console,
+        control::relay_tunnel,
+        control::refused_client_certificates,
+        control::relay_encryption_requests_are_declined,
+        wake::wake_and_coalescing,
+        wake::wake_errors,
+        wake::hold_during_restoring,
+    ]
+}
+
+fn main() -> ExitCode {
+    oxarium_router_testkit::init_crypto();
+    if let Ok(level) = std::env::var("OXARIUM_TEST_LOG") {
+        let level = level.parse().unwrap_or(tracing::Level::DEBUG);
+        tracing_subscriber::fmt().with_max_level(level).with_test_writer().init();
+    }
+    let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let tests: Vec<_> = all_tests()
+        .into_iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .collect();
+    if std::env::args().any(|a| a == "--list") {
+        for (name, _) in &tests {
+            println!("{name}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let prefix = format!("{}{}-", oxarium_router_testkit::docker::NAME_PREFIX, std::process::id());
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() else {
+        return ExitCode::FAILURE;
+    };
+    let failed = rt.block_on(async {
+        let cleanup_prefix = prefix.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                oxarium_router_testkit::docker::remove_leftovers_sync(&cleanup_prefix);
+                std::process::exit(130);
+            }
+        });
+        println!("setting up Postgres 18 and the fake control plane…");
+        let env = match Env::setup().await {
+            Ok(e) => e,
+            Err(e) => {
+                println!("setup failed: {e}");
+                return 1;
+            }
+        };
+        let mut failed = 0;
+        println!("running {} tests", tests.len());
+        for (name, f) in &tests {
+            let started = Instant::now();
+            let fut = f(env.clone());
+            let result = match tokio::time::timeout(Duration::from_secs(180), tokio::spawn(fut)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(join)) => Err(format!("panicked: {join}")),
+                Err(_) => Err("timed out".to_owned()),
+            };
+            match result {
+                Ok(()) => println!("test {name} ... ok ({:.1}s)", started.elapsed().as_secs_f64()),
+                Err(e) => {
+                    failed += 1;
+                    println!("test {name} ... FAILED ({:.1}s)\n    {e}", started.elapsed().as_secs_f64());
+                }
+            }
+        }
+        println!(
+            "\ntest result: {}. {} passed; {failed} failed",
+            if failed == 0 { "ok" } else { "FAILED" },
+            tests.len() - failed
+        );
+        drop(env);
+        failed
+    });
+    drop(rt);
+    oxarium_router_testkit::docker::remove_leftovers_sync(&prefix);
+    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

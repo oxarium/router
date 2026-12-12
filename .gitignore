@@ -1,0 +1,7 @@
+/target
+/testkit/target
+/compat/rust-sqlx/target
+/compat/node/node_modules
+/compat/node/package-lock.json
+/bench/out
+*.log

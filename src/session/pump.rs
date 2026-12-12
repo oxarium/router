@@ -1,0 +1,479 @@
+//! The data path of one client: a single poll loop that moves bytes both
+//! ways between the client and its attached server connection.
+//!
+//! Both directions are polled in the same loop with bounded output buffers,
+//! so a peer that stops reading only stalls its own direction (no deadlock
+//! when both sides write at once). Messages that need inspection are held
+//! whole; large row and COPY data stream through. An idle client holds no
+//! read buffer: the loop waits for socket readiness first.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::io::poll_read_buf;
+
+use super::tracker::{ClientState, TrackError, Tracker};
+use crate::pool::{KillReason, SessionCtl};
+use crate::protocol::backend::{self, ErrorFields};
+use crate::protocol::frontend::{self, parse_target};
+use crate::protocol::{ProtocolError, read_header};
+use crate::routes::PoolMode;
+use crate::server::ServerConn;
+
+/// A client transport. TCP clients can wait for readability without a
+/// buffer; other transports (TLS) are simply read.
+pub trait ClientIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl ClientIo for TcpStream {
+    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpStream::poll_read_ready(self, cx)
+    }
+}
+
+impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {}
+
+const CLIENT_READ_CHUNK: usize = 8 * 1024;
+const SERVER_READ_CHUNK: usize = 32 * 1024;
+/// Stop reading a side while this much is queued for the other.
+const HIGH_WATER: usize = 256 * 1024;
+/// Larger messages of pass-through types stream instead of being held.
+pub const STREAM_THRESHOLD: usize = 64 * 1024;
+/// Frontend messages that are always small (`Describe`, `Close`, `Execute`,
+/// `Sync`, `Flush`, `Terminate`, `CopyDone`, `CopyFail`).
+const SMALL_MESSAGE: usize = 64 * 1024;
+/// Largest server message the router holds whole.
+const MAX_HELD_SERVER_MESSAGE: usize = 16 << 20;
+/// Largest server message at all (Postgres' own limit is 1 GiB).
+const MAX_SERVER_MESSAGE: usize = 1 << 30;
+
+/// Why the loop stopped.
+#[derive(Debug)]
+pub enum Event {
+    /// The client sent a message and no server is attached.
+    NeedServer,
+    /// Transaction mode: the attached server finished the transaction.
+    Release,
+    /// A message must be held whole and needs this much budget.
+    NeedBudget(usize),
+    /// The client closed the connection or sent `Terminate`.
+    ClientGone,
+    /// The server connection failed.
+    ServerGone,
+    /// The router ended the session.
+    Killed(KillReason),
+    /// A router-injected query failed (e.g. an invalid parameter value).
+    InternalFailed(ErrorFields),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PumpError {
+    Client(ProtocolError),
+    Server(&'static str),
+    TooManyStatements,
+}
+
+impl From<TrackError> for PumpError {
+    fn from(e: TrackError) -> Self {
+        match e {
+            TrackError::Client(p) => Self::Client(p),
+            TrackError::Server(m) => Self::Server(m),
+            TrackError::TooManyStatements => Self::TooManyStatements,
+        }
+    }
+}
+
+fn allowed_frontend(tag: u8) -> bool {
+    matches!(
+        tag,
+        frontend::BIND
+            | frontend::CLOSE
+            | frontend::COPY_DATA
+            | frontend::COPY_DONE
+            | frontend::COPY_FAIL
+            | frontend::DESCRIBE
+            | frontend::EXECUTE
+            | frontend::FLUSH
+            | frontend::FUNCTION_CALL
+            | frontend::PARSE
+            | frontend::QUERY
+            | frontend::SYNC
+            | frontend::TERMINATE
+    )
+}
+
+pub struct Pump<C> {
+    pub client: C,
+    pub cin: BytesMut,
+    pub cout: BytesMut,
+    pub server: Option<ServerConn>,
+    pub tracker: Tracker,
+    pub cs: ClientState,
+    pub mode: PoolMode,
+    pub budget: Option<OwnedSemaphorePermit>,
+    max_message: usize,
+    /// Bytes of the current client message still to pass through.
+    pub c_stream_left: usize,
+    /// Bytes of the current server message still to pass through.
+    pub s_stream_left: usize,
+    s_stream_forward: bool,
+    client_flush_pending: bool,
+    progress: bool,
+    ctl: Arc<SessionCtl>,
+}
+
+impl<C: ClientIo> Pump<C> {
+    pub fn new(
+        client: C,
+        cin: BytesMut,
+        cs: ClientState,
+        mode: PoolMode,
+        max_message: usize,
+        ctl: Arc<SessionCtl>,
+    ) -> Self {
+        Self {
+            client,
+            cin,
+            cout: BytesMut::new(),
+            server: None,
+            tracker: Tracker::new(),
+            cs,
+            mode,
+            budget: None,
+            max_message,
+            c_stream_left: 0,
+            s_stream_left: 0,
+            s_stream_forward: false,
+            client_flush_pending: false,
+            progress: false,
+            ctl,
+        }
+    }
+
+    /// Attaches a server connection with a fresh tracker.
+    pub fn attach(&mut self, conn: ServerConn) {
+        self.tracker = Tracker::new();
+        self.s_stream_left = 0;
+        self.server = Some(conn);
+    }
+
+    pub fn detach(&mut self) -> Option<ServerConn> {
+        self.server.take()
+    }
+
+    /// Whether the attached server's state is fully known (no response
+    /// owed, nothing half-sent or half-received).
+    pub fn server_quiescent(&self) -> bool {
+        self.c_stream_left == 0
+            && self.s_stream_left == 0
+            && self.tracker.is_quiescent()
+            && self.server.as_ref().is_some_and(|s| s.rbuf.is_empty() && s.state.wbuf.is_empty())
+    }
+
+    pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, PumpError>> {
+        loop {
+            if let Some(reason) = self.ctl.poll_killed(cx) {
+                return Poll::Ready(Ok(Event::Killed(reason)));
+            }
+            self.progress = false;
+
+            // 1. Bytes for the client.
+            if !self.cout.is_empty() {
+                match Pin::new(&mut self.client).poll_write(cx, &self.cout) {
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ClientGone)),
+                    Poll::Ready(Ok(n)) => {
+                        self.cout.advance(n);
+                        self.client_flush_pending = true;
+                        self.progress = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if self.client_flush_pending && self.cout.is_empty() {
+                match Pin::new(&mut self.client).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => self.client_flush_pending = false,
+                    Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ClientGone)),
+                    Poll::Pending => {}
+                }
+            }
+
+            // 2. Bytes for the server.
+            if let Some(s) = self.server.as_mut()
+                && !s.state.wbuf.is_empty()
+            {
+                match Pin::new(&mut s.stream).poll_write(cx, &s.state.wbuf) {
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ServerGone)),
+                    Poll::Ready(Ok(n)) => {
+                        s.state.wbuf.advance(n);
+                        self.progress = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // 3. Bytes from the server.
+            if self.cout.len() < HIGH_WATER
+                && let Some(s) = self.server.as_mut()
+            {
+                if s.rbuf.capacity() - s.rbuf.len() < 4096 {
+                    s.rbuf.reserve(SERVER_READ_CHUNK);
+                }
+                match poll_read_buf(Pin::new(&mut s.stream), cx, &mut s.rbuf) {
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ServerGone)),
+                    Poll::Ready(Ok(_)) => self.progress = true,
+                    Poll::Pending => {}
+                }
+            }
+            match self.process_server() {
+                Ok(Some(ev)) => return Poll::Ready(Ok(ev)),
+                Ok(None) => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+
+            // 4. Bytes from the client.
+            let server_room = self.server.as_ref().is_none_or(|s| s.state.wbuf.len() < HIGH_WATER);
+            if server_room && self.cin.len() < self.max_message + 5 {
+                let ready = if self.cin.capacity() == 0 {
+                    match self.client.poll_read_ready(cx) {
+                        Poll::Ready(Ok(())) => true,
+                        Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ClientGone)),
+                        Poll::Pending => false,
+                    }
+                } else {
+                    true
+                };
+                if ready {
+                    if self.cin.capacity() - self.cin.len() < 1024 {
+                        self.cin.reserve(CLIENT_READ_CHUNK);
+                    }
+                    match poll_read_buf(Pin::new(&mut self.client), cx, &mut self.cin) {
+                        Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ClientGone)),
+                        Poll::Ready(Ok(_)) => self.progress = true,
+                        Poll::Pending => {}
+                    }
+                }
+            }
+            match self.process_client() {
+                Ok(Some(ev)) => return Poll::Ready(Ok(ev)),
+                Ok(None) => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+            if self.should_release() {
+                return Poll::Ready(Ok(Event::Release));
+            }
+
+            if !self.progress {
+                self.shrink_idle();
+                return Poll::Pending;
+            }
+        }
+    }
+
+    /// Frees buffers an idle client does not need.
+    fn shrink_idle(&mut self) {
+        if self.server.is_none() {
+            if self.cin.is_empty() && self.cin.capacity() > 0 {
+                self.cin = BytesMut::new();
+            }
+            if self.cout.is_empty() && self.cout.capacity() > 0 {
+                self.cout = BytesMut::new();
+            }
+        }
+    }
+
+    fn can_stream(&self, tag: u8) -> bool {
+        match tag {
+            frontend::QUERY | frontend::FUNCTION_CALL | frontend::COPY_DATA => true,
+            frontend::PARSE | frontend::BIND => !self.cs.rewrite,
+            _ => false,
+        }
+    }
+
+    fn process_client(&mut self) -> Result<Option<Event>, PumpError> {
+        loop {
+            if self.c_stream_left > 0 {
+                let Some(s) = self.server.as_mut() else {
+                    return Err(PumpError::Server("streaming without a server"));
+                };
+                let room = HIGH_WATER.saturating_sub(s.state.wbuf.len());
+                let n = self.cin.len().min(self.c_stream_left).min(room);
+                if n == 0 {
+                    return Ok(None);
+                }
+                s.state.wbuf.extend_from_slice(&self.cin[..n]);
+                self.cin.advance(n);
+                self.c_stream_left -= n;
+                self.progress = true;
+                continue;
+            }
+            let Some(h) = read_header(&self.cin, self.max_message).map_err(PumpError::Client)? else {
+                return Ok(None);
+            };
+            if !allowed_frontend(h.tag) {
+                return Err(PumpError::Client(ProtocolError("invalid frontend message type")));
+            }
+            let small_only = matches!(
+                h.tag,
+                frontend::DESCRIBE
+                    | frontend::CLOSE
+                    | frontend::EXECUTE
+                    | frontend::SYNC
+                    | frontend::FLUSH
+                    | frontend::TERMINATE
+                    | frontend::COPY_DONE
+                    | frontend::COPY_FAIL
+            );
+            if small_only && h.body_len > SMALL_MESSAGE {
+                return Err(PumpError::Client(ProtocolError("message too large")));
+            }
+            if h.tag == frontend::TERMINATE {
+                return Ok(Some(Event::ClientGone));
+            }
+            let total = h.total_len();
+            let whole = self.cin.len() >= total;
+
+            if self.server.is_none() {
+                if !whole {
+                    if self.can_stream(h.tag) && total > STREAM_THRESHOLD {
+                        return Ok(Some(Event::NeedServer));
+                    }
+                    if total > STREAM_THRESHOLD && self.budget.is_none() {
+                        return Ok(Some(Event::NeedBudget(total)));
+                    }
+                    self.cin.reserve(total - self.cin.len());
+                    return Ok(None);
+                }
+                // Answered without a server: nothing is pending, so the
+                // transaction status is idle.
+                match h.tag {
+                    frontend::SYNC => {
+                        self.cin.advance(total);
+                        backend::put_ready(&mut self.cout, b'I');
+                        self.progress = true;
+                        continue;
+                    }
+                    frontend::FLUSH => {
+                        self.cin.advance(total);
+                        self.progress = true;
+                        continue;
+                    }
+                    frontend::CLOSE if self.cs.rewrite => {
+                        let t = parse_target(&self.cin[5..total]).map_err(PumpError::Client)?;
+                        if t.kind != b'S' {
+                            return Ok(Some(Event::NeedServer));
+                        }
+                        if !t.name.is_empty() {
+                            let name = t.name.to_vec();
+                            self.cs.statements.remove(&name);
+                        }
+                        self.cin.advance(total);
+                        backend::put_close_complete(&mut self.cout);
+                        self.progress = true;
+                        continue;
+                    }
+                    _ => return Ok(Some(Event::NeedServer)),
+                }
+            }
+
+            let streamable = self.can_stream(h.tag);
+            let Some(s) = self.server.as_mut() else { return Ok(None) };
+            if s.state.wbuf.len() >= HIGH_WATER {
+                return Ok(None);
+            }
+            if !whole {
+                if streamable && total > STREAM_THRESHOLD {
+                    self.tracker.on_client_streamed(h.tag)?;
+                    let n = self.cin.len();
+                    s.state.wbuf.extend_from_slice(&self.cin);
+                    self.cin.clear();
+                    self.c_stream_left = total - n;
+                    self.progress = true;
+                    continue;
+                }
+                if total > STREAM_THRESHOLD && self.budget.is_none() {
+                    return Ok(Some(Event::NeedBudget(total)));
+                }
+                self.cin.reserve(total - self.cin.len());
+                return Ok(None);
+            }
+            let msg = self.cin.split_to(total);
+            self.tracker.on_client(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
+            self.budget = None;
+            self.progress = true;
+        }
+    }
+
+    fn process_server(&mut self) -> Result<Option<Event>, PumpError> {
+        let Some(s) = self.server.as_mut() else { return Ok(None) };
+        loop {
+            if self.s_stream_left > 0 {
+                let n = s.rbuf.len().min(self.s_stream_left);
+                if n == 0 {
+                    break;
+                }
+                if self.s_stream_forward {
+                    self.cout.extend_from_slice(&s.rbuf[..n]);
+                }
+                s.rbuf.advance(n);
+                self.s_stream_left -= n;
+                self.progress = true;
+                continue;
+            }
+            if self.cout.len() >= HIGH_WATER {
+                break;
+            }
+            let Some(h) = read_header(&s.rbuf, MAX_SERVER_MESSAGE).map_err(|e| PumpError::Server(e.0))? else {
+                break;
+            };
+            let total = h.total_len();
+            if s.rbuf.len() < total {
+                if total > STREAM_THRESHOLD
+                    && matches!(h.tag, backend::DATA_ROW | backend::COPY_DATA | backend::FUNCTION_CALL_RESPONSE)
+                {
+                    let forward = self.tracker.stream_disposition(h.tag)?;
+                    let n = s.rbuf.len();
+                    if forward {
+                        self.cout.extend_from_slice(&s.rbuf);
+                    }
+                    s.rbuf.clear();
+                    self.s_stream_left = total - n;
+                    self.s_stream_forward = forward;
+                    self.progress = true;
+                    continue;
+                }
+                if total > MAX_HELD_SERVER_MESSAGE {
+                    return Err(PumpError::Server("server message too large"));
+                }
+                s.rbuf.reserve(total - s.rbuf.len());
+                break;
+            }
+            let msg = s.rbuf.split_to(total);
+            self.tracker.on_server(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
+            self.progress = true;
+        }
+        if let Some(e) = self.tracker.internal_error.take() {
+            return Ok(Some(Event::InternalFailed(e)));
+        }
+        Ok(None)
+    }
+
+    /// Transaction mode: the attached server finished its work (checked
+    /// after the client's pending input was processed, so a server attached
+    /// for a message is not released before the message is sent).
+    fn should_release(&self) -> bool {
+        self.mode == PoolMode::Transaction
+            && self.s_stream_left == 0
+            && self.c_stream_left == 0
+            && self.tracker.is_idle()
+            && self.server.as_ref().is_some_and(|s| s.rbuf.is_empty() && s.state.wbuf.is_empty())
+    }
+}

@@ -1,0 +1,215 @@
+//! Accept loops for the `pg` and `control` listeners and the health
+//! endpoint.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+use crate::preamble;
+use crate::protocol::backend::{self, Severity};
+use crate::router::Router;
+use crate::session::{self, Entry};
+
+/// Counts a client connection for its lifetime.
+struct ConnSlot(Arc<Router>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn take_slot(router: &Arc<Router>) -> Option<ConnSlot> {
+    let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
+    let slot = ConnSlot(router.clone());
+    (n <= router.config.max_client_connections).then_some(slot)
+}
+
+/// Refuses a connection over the global cap with a Postgres error.
+async fn refuse(mut stream: TcpStream) {
+    let mut out = BytesMut::new();
+    backend::put_error(&mut out, Severity::Fatal, "53300", "sorry, too many clients already");
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&out)).await;
+}
+
+/// Pauses after `accept` errors such as EMFILE instead of spinning.
+async fn accept_backoff(e: &std::io::Error) {
+    tracing::warn!(error = %e, "accept failed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
+    let mut shutdown = router.subscribe_shutdown();
+    loop {
+        let (stream, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    accept_backoff(&e).await;
+                    continue;
+                }
+            },
+            _ = shutdown.changed() => return,
+        };
+        if !router.config.pg_allow.is_empty() && !router.config.pg_allow.iter().any(|c| c.contains(peer.ip())) {
+            tracing::debug!(%peer, "connection from a source outside the allow-list");
+            continue;
+        }
+        let _ = stream.set_nodelay(true);
+        let Some(slot) = take_slot(&router) else {
+            tokio::spawn(refuse(stream));
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            session::serve(router, stream, peer, Entry::Pg, BytesMut::new()).await;
+        });
+    }
+}
+
+pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
+    let mut shutdown = router.subscribe_shutdown();
+    loop {
+        let (stream, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    accept_backoff(&e).await;
+                    continue;
+                }
+            },
+            _ = shutdown.changed() => return,
+        };
+        let _ = stream.set_nodelay(true);
+        let Some(slot) = take_slot(&router) else {
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            control_connection(router, stream, peer).await;
+        });
+    }
+}
+
+async fn control_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
+    let Some(identity) = router.identity.current() else {
+        tracing::warn!(%peer, "control connection refused: no service identity loaded");
+        return;
+    };
+    let acceptor = TlsAcceptor::from(identity.control_server.clone());
+    let setup = async {
+        let mut tls = match acceptor.accept(stream).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::info!(%peer, error = %e, "control TLS handshake failed");
+                return None;
+            }
+        };
+        let mut buf = BytesMut::with_capacity(preamble::MAX_PREAMBLE);
+        let end = loop {
+            match preamble::find_line(&buf) {
+                Ok(Some(n)) => break n,
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::info!(%peer, error = e.0, "control preamble refused");
+                    return None;
+                }
+            }
+            match tls.read_buf(&mut buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        };
+        let line = buf.split_to(end);
+        match preamble::parse(&line) {
+            Ok(entry) => Some((tls, entry, buf)),
+            Err(e) => {
+                tracing::info!(%peer, error = e.0, "control preamble refused");
+                let mut out = BytesMut::new();
+                backend::put_error(&mut out, Severity::Fatal, "08P01", e.0);
+                let _ = tls.write_all(&out).await;
+                let _ = tls.shutdown().await;
+                None
+            }
+        }
+    };
+    let Ok(Some((tls, entry, rest))) = tokio::time::timeout(router.config.auth_timeout, setup).await else {
+        return;
+    };
+    match &entry {
+        Entry::Trusted { db_ref, role } => tracing::info!(%peer, db_ref = %db_ref, role = %role, "console session"),
+        Entry::Relay { db_ref } => tracing::debug!(%peer, db_ref = %db_ref, "relay session"),
+        Entry::Pg => {}
+    }
+    session::serve(router, tls, peer, entry, rest).await;
+}
+
+/// `GET /healthz` on loopback.
+pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(512);
+            let read = async {
+                let mut chunk = [0u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 4096 {
+                    let n = stream.read(&mut chunk).await.ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Some(())
+            };
+            if tokio::time::timeout(Duration::from_secs(2), read).await.ok().flatten().is_none() {
+                return;
+            }
+            let healthz = buf.starts_with(b"GET /healthz ") || buf.starts_with(b"GET /healthz?");
+            let response = if healthz {
+                let snapshot = router.routes.snapshot();
+                let body = serde_json::json!({
+                    "status": if router.shutting_down() { "stopping" } else { "ok" },
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "routes_loaded": router.routes.has_snapshot(),
+                    "routes_generation": snapshot.generation,
+                    "databases": snapshot.databases.len(),
+                    "connections": router.connections.load(Ordering::Relaxed),
+                })
+                .to_string();
+                let status = if router.shutting_down() { "503 Service Unavailable" } else { "200 OK" };
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+/// The `healthcheck` subcommand: exit status 0 when `/healthz` answers 200.
+pub async fn healthcheck(addr: SocketAddr) -> bool {
+    let check = async {
+        let mut s = TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n").await.ok()?;
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        Some(buf.starts_with(b"HTTP/1.1 200 "))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(3), check).await, Ok(Some(true)))
+}

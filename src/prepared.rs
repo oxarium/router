@@ -1,0 +1,224 @@
+//! Named prepared statements in transaction mode.
+//!
+//! A client's statement names mean nothing to the server connection that
+//! happens to run its next transaction. The router therefore gives every
+//! statement a server-side name derived from its content — SHA-256 of the
+//! query, the parameter types and the client's `search_path` (which decides
+//! what the query's names resolve to) — so clients of the same role share
+//! statements on a server connection, and re-prepares a statement on a
+//! server connection that does not have it yet, just before it is used.
+//!
+//! * [`ClientStatements`]: client name → statement definition.
+//! * [`ServerStatements`]: statements present on one server connection, with
+//!   LRU eviction (statements used by the current batch are never evicted).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ring::digest;
+
+/// Length of a statement id (160 bits of SHA-256).
+pub const ID_LEN: usize = 20;
+pub type StmtId = [u8; ID_LEN];
+
+/// Prefix of server-side statement names created by the router.
+pub const NAME_PREFIX: &[u8] = b"oxr_";
+
+/// A statement as the client defined it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StmtDef {
+    pub id: StmtId,
+    pub query: Box<[u8]>,
+    /// Parameter-type block as sent in `Parse` (count word + OIDs).
+    pub param_types: Box<[u8]>,
+}
+
+impl StmtDef {
+    pub fn new(query: &[u8], param_types: &[u8], search_path: &[u8]) -> Self {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        for part in [query, param_types, search_path] {
+            ctx.update(&(part.len() as u64).to_be_bytes());
+            ctx.update(part);
+        }
+        let mut id = [0u8; ID_LEN];
+        id.copy_from_slice(&ctx.finish().as_ref()[..ID_LEN]);
+        Self { id, query: query.into(), param_types: param_types.into() }
+    }
+
+    /// The server-side name: `oxr_` + 40 hex digits (44 bytes < NAMEDATALEN).
+    pub fn server_name(&self) -> [u8; NAME_PREFIX.len() + 2 * ID_LEN] {
+        server_name(&self.id)
+    }
+}
+
+pub fn server_name(id: &StmtId) -> [u8; NAME_PREFIX.len() + 2 * ID_LEN] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; NAME_PREFIX.len() + 2 * ID_LEN];
+    out[..NAME_PREFIX.len()].copy_from_slice(NAME_PREFIX);
+    for (i, b) in id.iter().enumerate() {
+        out[NAME_PREFIX.len() + 2 * i] = HEX[(b >> 4) as usize];
+        out[NAME_PREFIX.len() + 2 * i + 1] = HEX[(b & 0xf) as usize];
+    }
+    out
+}
+
+/// A client's named statements.
+#[derive(Debug, Default)]
+pub struct ClientStatements {
+    map: HashMap<Box<[u8]>, Arc<StmtDef>>,
+}
+
+impl ClientStatements {
+    pub fn get(&self, name: &[u8]) -> Option<&Arc<StmtDef>> {
+        self.map.get(name)
+    }
+
+    /// Inserts or replaces; returns the previous definition.
+    pub fn insert(&mut self, name: &[u8], def: Arc<StmtDef>) -> Option<Arc<StmtDef>> {
+        self.map.insert(name.into(), def)
+    }
+
+    pub fn remove(&mut self, name: &[u8]) -> Option<Arc<StmtDef>> {
+        self.map.remove(name)
+    }
+
+    /// Puts back what an undone `insert`/`remove` changed.
+    pub fn restore(&mut self, name: &[u8], previous: Option<Arc<StmtDef>>) {
+        match previous {
+            Some(def) => {
+                self.map.insert(name.into(), def);
+            }
+            None => {
+                self.map.remove(name);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
+/// Statements prepared on one server connection.
+#[derive(Debug, Default)]
+pub struct ServerStatements {
+    /// id → last use (a per-connection counter).
+    map: HashMap<StmtId, u64>,
+    clock: u64,
+    /// Clock value at the start of the current batch (last `Sync`).
+    batch_start: u64,
+}
+
+impl ServerStatements {
+    pub fn contains(&self, id: &StmtId) -> bool {
+        self.map.contains_key(id)
+    }
+
+    /// Marks `id` as used (present or about to be prepared).
+    pub fn touch(&mut self, id: StmtId) {
+        self.clock += 1;
+        self.map.insert(id, self.clock);
+    }
+
+    pub fn remove(&mut self, id: &StmtId) {
+        self.map.remove(id);
+    }
+
+    /// Starts a new batch: statements touched from now on are protected
+    /// from eviction until the next call.
+    pub fn new_batch(&mut self) {
+        self.batch_start = self.clock;
+    }
+
+    /// The least recently used statement not used by the current batch,
+    /// if the set holds `cap` or more statements.
+    pub fn eviction_candidate(&self, cap: usize) -> Option<StmtId> {
+        if self.map.len() < cap {
+            return None;
+        }
+        self.map.iter().filter(|(_, used)| **used <= self.batch_start).min_by_key(|(_, used)| **used).map(|(id, _)| *id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// After `DISCARD ALL` / `DEALLOCATE ALL`.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_depend_on_query_types_and_search_path() {
+        let a = StmtDef::new(b"select 1", b"\0\0", b"public");
+        let b = StmtDef::new(b"select 1", b"\0\0", b"public");
+        assert_eq!(a.id, b.id);
+        assert_ne!(a.id, StmtDef::new(b"select 2", b"\0\0", b"public").id);
+        assert_ne!(a.id, StmtDef::new(b"select 1", b"\0\x01\0\0\0\x17", b"public").id);
+        assert_ne!(a.id, StmtDef::new(b"select 1", b"\0\0", b"other").id);
+        // Length prefixes keep field boundaries unambiguous.
+        assert_ne!(StmtDef::new(b"ab", b"c", b"").id, StmtDef::new(b"a", b"bc", b"").id);
+    }
+
+    #[test]
+    fn server_names_are_short_and_stable() {
+        let def = StmtDef::new(b"select 1", b"\0\0", b"");
+        let name = def.server_name();
+        assert_eq!(name.len(), 44);
+        assert!(name.starts_with(b"oxr_"));
+        assert!(name[4..].iter().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(name, server_name(&def.id));
+    }
+
+    #[test]
+    fn client_statements_undo() {
+        let mut c = ClientStatements::default();
+        let d1 = Arc::new(StmtDef::new(b"q1", b"\0\0", b""));
+        let d2 = Arc::new(StmtDef::new(b"q2", b"\0\0", b""));
+        assert!(c.insert(b"s", d1.clone()).is_none());
+        let prev = c.insert(b"s", d2.clone());
+        assert_eq!(prev.as_ref(), Some(&d1));
+        c.restore(b"s", prev);
+        assert_eq!(c.get(b"s"), Some(&d1));
+        c.restore(b"s", None);
+        assert!(c.get(b"s").is_none());
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn eviction_spares_the_current_batch() {
+        let mut s = ServerStatements::default();
+        let ids: Vec<StmtId> = (0u8..4).map(|i| [i; ID_LEN]).collect();
+        for id in &ids[..3] {
+            s.touch(*id);
+        }
+        assert_eq!(s.eviction_candidate(4), None);
+        assert_eq!(s.eviction_candidate(3), None, "all three belong to the current batch");
+        s.new_batch();
+        s.touch(ids[0]);
+        s.touch(ids[3]);
+        // ids[1] is the least recently used outside the batch.
+        assert_eq!(s.eviction_candidate(3), Some(ids[1]));
+        s.remove(&ids[1]);
+        assert_eq!(s.eviction_candidate(3), Some(ids[2]));
+        s.clear();
+        assert!(s.is_empty());
+    }
+}

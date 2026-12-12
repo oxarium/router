@@ -1,0 +1,14 @@
+# Client compatibility check: sqlx (prepared statements cached per
+# connection) through the router in transaction mode. Not part of the
+# router's workspace or dependency graph.
+[package]
+name = "oxarium-router-compat-sqlx"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[workspace]

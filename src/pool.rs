@@ -1,0 +1,692 @@
+//! Per-database server-connection pools.
+//!
+//! A database's pool holds at most `pool.size` server connections in total
+//! (open or being opened), shared by its roles. A client that finds no idle
+//! connection of its role opens one if the pool has room, replaces an idle
+//! connection of another role if not, and otherwise queues (FIFO) for up to
+//! the queue timeout. Idle connections close after the idle timeout so
+//! pooled connections never keep a database awake.
+//!
+//! Opening a connection follows `database.md`'s failure mapping: wake the
+//! database through its agent when the upstream refuses or is unreachable
+//! (retrying for up to 15 s), hold the client while the database is
+//! `restoring`/`moving` or has no upstream (up to 30 s, until the routes
+//! change), and otherwise fail with `57P03`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::Context;
+use std::time::{Duration, Instant, SystemTime};
+
+use futures_util::task::AtomicWaker;
+use tokio::sync::oneshot;
+
+use crate::params::ParamMap;
+use crate::protocol::backend::ErrorFields;
+use crate::router::Router;
+use crate::routes::{DbRoute, DbStatus, Login, PoolMode, Snapshot};
+use crate::server::{self, ConnectError, ServerConn};
+use crate::wake::WakeOutcome;
+
+/// Idle connections unused for longer are checked before reuse.
+const LIVENESS_CHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// Why a session was ended by the router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KillReason {
+    LoginExpired = 1,
+    LoginRemoved = 2,
+    DatabaseRemoved = 3,
+    UpstreamChanged = 4,
+    Shutdown = 5,
+}
+
+impl KillReason {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::LoginExpired),
+            2 => Some(Self::LoginRemoved),
+            3 => Some(Self::DatabaseRemoved),
+            4 => Some(Self::UpstreamChanged),
+            5 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+
+    /// SQLSTATE and message sent to the client.
+    pub fn error(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LoginExpired => ("57P01", "terminating connection because the session login expired"),
+            Self::LoginRemoved => ("57P01", "terminating connection because the login was revoked"),
+            Self::DatabaseRemoved => ("57P01", "terminating connection because the database was removed"),
+            Self::UpstreamChanged => ("57P01", "terminating connection because the database moved; reconnect"),
+            Self::Shutdown => ("57P01", "terminating connection because the router is shutting down"),
+        }
+    }
+}
+
+/// Lets the router end a running session.
+#[derive(Debug, Default)]
+pub struct SessionCtl {
+    kill: AtomicU8,
+    waker: AtomicWaker,
+    /// Upstream generation of the attached server connection (0: none).
+    pub attached_gen: AtomicU64,
+}
+
+impl SessionCtl {
+    pub fn kill(&self, reason: KillReason) {
+        if self.kill.compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.waker.wake();
+        }
+    }
+
+    pub fn killed(&self) -> Option<KillReason> {
+        KillReason::from_u8(self.kill.load(Ordering::Acquire))
+    }
+
+    pub fn poll_killed(&self, cx: &mut Context<'_>) -> Option<KillReason> {
+        if let Some(r) = self.killed() {
+            return Some(r);
+        }
+        self.waker.register(cx.waker());
+        self.killed()
+    }
+}
+
+struct SessionEntry {
+    login: Option<Arc<Login>>,
+    mode: PoolMode,
+    ctl: Arc<SessionCtl>,
+}
+
+/// Why a server connection could not be had.
+#[derive(Debug)]
+pub enum AcquireError {
+    /// Queue wait exceeded (`53300`).
+    QueueTimeout,
+    /// The database is unavailable (`57P03`).
+    Unavailable(&'static str),
+    /// Postgres refused with this error; forward it.
+    Upstream(ErrorFields),
+    /// The pool was closed (database removed).
+    Gone,
+}
+
+enum Grant {
+    Conn(Box<ServerConn>),
+    Slot,
+}
+
+struct Waiter {
+    role: Arc<str>,
+    tx: oneshot::Sender<Grant>,
+}
+
+struct PoolState {
+    size: usize,
+    /// Connections open or being opened.
+    total: usize,
+    idle: Vec<ServerConn>,
+    waiters: VecDeque<Waiter>,
+    upstream_gen: u64,
+    closed: bool,
+}
+
+impl PoolState {
+    /// Hands free slots to waiters.
+    fn grant_slots(&mut self) {
+        while self.total < self.size {
+            let Some(w) = self.waiters.pop_front() else { break };
+            self.total += 1;
+            if w.tx.send(Grant::Slot).is_err() {
+                self.total -= 1;
+            }
+        }
+    }
+}
+
+/// Counters reported to the control plane.
+#[derive(Debug, Default)]
+pub struct DbStats {
+    pub clients: AtomicUsize,
+    pub errors: AtomicU64,
+    wakes: Mutex<Vec<u32>>,
+}
+
+impl DbStats {
+    pub fn error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_wake(&self, ms: u32) {
+        let mut w = self.wakes.lock().unwrap_or_else(|p| p.into_inner());
+        if w.len() < 10_000 {
+            w.push(ms);
+        }
+    }
+
+    /// Takes the wake samples recorded so far.
+    pub fn take_wakes(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.wakes.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Puts samples back after a failed report.
+    pub fn restore_wakes(&self, mut samples: Vec<u32>) {
+        let mut w = self.wakes.lock().unwrap_or_else(|p| p.into_inner());
+        samples.append(&mut w);
+        samples.truncate(10_000);
+        *w = samples;
+    }
+}
+
+/// Decrements `total` unless defused (an open that did not complete).
+struct SlotGuard<'a> {
+    pool: &'a DbPool,
+    armed: bool,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.pool.lock();
+            st.total = st.total.saturating_sub(1);
+            st.grant_slots();
+        }
+    }
+}
+
+pub struct DbPool {
+    pub db_ref: Arc<str>,
+    route: RwLock<Arc<DbRoute>>,
+    state: Mutex<PoolState>,
+    welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
+    sessions: Mutex<HashMap<u64, SessionEntry>>,
+    pub stats: DbStats,
+}
+
+impl std::fmt::Debug for DbPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbPool").field("ref", &self.db_ref).finish_non_exhaustive()
+    }
+}
+
+/// Status values for which a new server connection may be used or opened.
+fn servable(status: DbStatus) -> bool {
+    matches!(status, DbStatus::Ready | DbStatus::Sleeping | DbStatus::Failed)
+}
+
+impl DbPool {
+    fn new(route: Arc<DbRoute>) -> Self {
+        Self {
+            db_ref: route.db_ref.as_str().into(),
+            state: Mutex::new(PoolState {
+                size: route.pool_size,
+                total: 0,
+                idle: Vec::new(),
+                waiters: VecDeque::new(),
+                upstream_gen: 1,
+                closed: false,
+            }),
+            route: RwLock::new(route),
+            welcome: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            stats: DbStats::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn route(&self) -> Arc<DbRoute> {
+        self.route.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.route().max_clients
+    }
+
+    /// Open (or opening) server connections and waiting clients.
+    pub fn gauges(&self) -> (usize, usize) {
+        let st = self.lock();
+        (st.total, st.waiters.iter().filter(|w| !w.tx.is_closed()).count())
+    }
+
+    /// The role's default parameters, from its last fresh connection.
+    pub fn welcome(&self, role: &str) -> Option<Arc<ParamMap>> {
+        self.welcome.lock().unwrap_or_else(|p| p.into_inner()).get(role).cloned()
+    }
+
+    // ---- sessions ----------------------------------------------------------
+
+    pub fn register_session(&self, id: u64, login: Option<Arc<Login>>, mode: PoolMode, ctl: Arc<SessionCtl>) {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(id, SessionEntry { login, mode, ctl });
+    }
+
+    pub fn unregister_session(&self, id: u64) {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+    }
+
+    fn kill_sessions(&self, mut pick: impl FnMut(&SessionEntry) -> Option<KillReason>) -> usize {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = 0;
+        for s in sessions.values() {
+            if let Some(reason) = pick(s) {
+                s.ctl.kill(reason);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Ends sessions whose login expired at or before `now`.
+    pub fn expire_sessions(&self, now: SystemTime) -> usize {
+        self.kill_sessions(|s| s.login.as_ref().filter(|l| l.expired(now)).map(|_| KillReason::LoginExpired))
+    }
+
+    // ---- route changes -------------------------------------------------------
+
+    /// Applies a new route for this database.
+    fn update_route(&self, new: Arc<DbRoute>) {
+        let old = std::mem::replace(&mut *self.route.write().unwrap_or_else(|p| p.into_inner()), new.clone());
+        let key = |r: &DbRoute| r.upstream.as_ref().map(|u| (u.instance_id.clone(), u.addr));
+        let upstream_changed = key(&old) != key(&new);
+        let mut closing = Vec::new();
+        let new_gen = {
+            let mut st = self.lock();
+            st.size = new.pool_size;
+            if upstream_changed {
+                st.upstream_gen += 1;
+                closing = std::mem::take(&mut st.idle);
+                st.total -= closing.len();
+            }
+            st.grant_slots();
+            st.upstream_gen
+        };
+        for c in closing {
+            tokio::spawn(c.terminate());
+        }
+        if upstream_changed {
+            // Session-mode clients on the old upstream would keep writing to
+            // an instance that is being replaced.
+            let n = self.kill_sessions(|s| {
+                let g = s.ctl.attached_gen.load(Ordering::Acquire);
+                (s.mode == PoolMode::Session && g != 0 && g < new_gen).then_some(KillReason::UpstreamChanged)
+            });
+            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "upstream changed");
+        }
+        // Logins that disappeared, or whose role changed.
+        let n = self.kill_sessions(|s| {
+            let l = s.login.as_ref()?;
+            match new.logins.get(&l.user) {
+                Some(n) if n.role == l.role => None,
+                _ => Some(KillReason::LoginRemoved),
+            }
+        });
+        if n > 0 {
+            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "login removed");
+        }
+    }
+
+    fn close(&self, reason: KillReason) {
+        let (idle, waiters) = {
+            let mut st = self.lock();
+            st.closed = true;
+            st.total -= st.idle.len();
+            (std::mem::take(&mut st.idle), std::mem::take(&mut st.waiters))
+        };
+        drop(waiters);
+        for c in idle {
+            tokio::spawn(c.terminate());
+        }
+        self.kill_sessions(|_| Some(reason));
+    }
+
+    // ---- acquire / release ---------------------------------------------------
+
+    /// Takes a server connection for `role`.
+    pub async fn acquire(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+        let deadline = tokio::time::Instant::now() + router.config.queue_timeout;
+        self.wait_servable(router).await?;
+        loop {
+            let mut dead = Vec::new();
+            let step = {
+                let mut st = self.lock();
+                if st.closed {
+                    return Err(AcquireError::Gone);
+                }
+                let mut found = None;
+                while let Some(i) = st.idle.iter().rposition(|c| c.role == *role) {
+                    let c = st.idle.swap_remove(i);
+                    // A connection used within the last second is assumed
+                    // alive; older ones are checked (one non-blocking read).
+                    if c.upstream_gen == st.upstream_gen
+                        && (c.last_used.elapsed() < LIVENESS_CHECK_AFTER || c.is_alive())
+                    {
+                        found = Some(c);
+                        break;
+                    }
+                    st.total -= 1;
+                    dead.push(c);
+                }
+                if let Some(c) = found {
+                    Step::Got(c)
+                } else if st.total < st.size {
+                    st.total += 1;
+                    Step::Open(None)
+                } else if !st.idle.is_empty() {
+                    // Replace the least recently used idle connection of
+                    // another role; the slot carries over.
+                    let i = st.idle.iter().enumerate().min_by_key(|(_, c)| c.last_used).map(|(i, _)| i).unwrap_or(0);
+                    Step::Open(Some(st.idle.swap_remove(i)))
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    st.waiters.push_back(Waiter { role: role.clone(), tx });
+                    Step::Wait(rx)
+                }
+            };
+            drop(dead);
+            match step {
+                Step::Got(c) => return Ok(c),
+                Step::Open(evict) => {
+                    if let Some(c) = evict {
+                        tokio::spawn(c.terminate());
+                    }
+                    return self.open_counted(router, role).await;
+                }
+                Step::Wait(mut rx) => match tokio::time::timeout_at(deadline, &mut rx).await {
+                    Ok(Ok(Grant::Conn(c))) => return Ok(*c),
+                    Ok(Ok(Grant::Slot)) => return self.open_counted(router, role).await,
+                    Ok(Err(_)) => continue,
+                    Err(_) => {
+                        rx.close();
+                        return match rx.try_recv() {
+                            Ok(Grant::Conn(c)) => Ok(*c),
+                            Ok(Grant::Slot) => self.open_counted(router, role).await,
+                            Err(_) => Err(AcquireError::QueueTimeout),
+                        };
+                    }
+                },
+            }
+        }
+    }
+
+    /// Returns a connection. `reusable`: its state is known to be clean.
+    pub fn release(&self, mut conn: ServerConn, reusable: bool) {
+        conn.shrink();
+        conn.last_used = Instant::now();
+        let mut to_close = None;
+        {
+            let mut st = self.lock();
+            if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
+                st.total -= 1;
+                to_close = Some(conn);
+                st.grant_slots();
+            } else {
+                let mut conn = Some(conn);
+                while let Some(w) = st.waiters.pop_front() {
+                    if w.tx.is_closed() {
+                        continue;
+                    }
+                    let Some(c) = conn.take() else { break };
+                    if w.role == c.role {
+                        match w.tx.send(Grant::Conn(Box::new(c))) {
+                            Ok(()) => break,
+                            Err(Grant::Conn(c)) => conn = Some(*c),
+                            Err(Grant::Slot) => {}
+                        }
+                    } else {
+                        // The waiter needs another role: close this one and
+                        // give it the slot.
+                        if w.tx.send(Grant::Slot).is_ok() {
+                            to_close = Some(c);
+                            break;
+                        }
+                        conn = Some(c);
+                    }
+                }
+                if let Some(c) = conn {
+                    st.idle.push(c);
+                }
+            }
+        }
+        if let Some(c) = to_close {
+            tokio::spawn(c.terminate());
+        }
+    }
+
+    /// Closes idle connections unused for `max_idle`. Returns how many.
+    pub fn reap_idle(&self, max_idle: Duration) -> usize {
+        let now = Instant::now();
+        let closing: Vec<ServerConn> = {
+            let mut st = self.lock();
+            let (keep, close): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut st.idle).into_iter().partition(|c| now.duration_since(c.last_used) < max_idle);
+            st.idle = keep;
+            st.total -= close.len();
+            close
+        };
+        let n = closing.len();
+        for c in closing {
+            tokio::spawn(c.terminate());
+        }
+        n
+    }
+
+    async fn open_counted(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+        let mut guard = SlotGuard { pool: self, armed: true };
+        let conn = self.open(router, role).await?;
+        guard.armed = false;
+        Ok(conn)
+    }
+
+    /// Waits while the database is restoring, moving or has no upstream.
+    async fn wait_servable(&self, router: &Router) -> Result<(), AcquireError> {
+        let route = self.route();
+        if servable(route.status) && route.upstream.is_some() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + router.config.hold_timeout;
+        let mut rx = router.routes.subscribe();
+        loop {
+            let route = self.route();
+            match route.status {
+                DbStatus::Deleting | DbStatus::Unknown => {
+                    return Err(AcquireError::Unavailable("database unavailable"));
+                }
+                s if servable(s) && route.upstream.is_some() => return Ok(()),
+                _ => {}
+            }
+            if self.lock().closed {
+                return Err(AcquireError::Gone);
+            }
+            if !wait_change(&mut rx, deadline).await {
+                return Err(AcquireError::Unavailable("database unavailable"));
+            }
+        }
+    }
+
+    /// Opens a connection, waking or holding as the route requires.
+    async fn open(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+        let cfg = &router.config;
+        let started = Instant::now();
+        let hold_deadline = tokio::time::Instant::now() + cfg.hold_timeout;
+        let mut routes_rx = router.routes.subscribe();
+        let mut wake_deadline: Option<Instant> = None;
+        let mut woke_addr: Option<(String, std::net::SocketAddr)> = None;
+        let mut leader = false;
+        let mut attempts: u32 = 0;
+        loop {
+            let route = self.route();
+            let generation = self.lock().upstream_gen;
+            let up = match (&route.upstream, route.status) {
+                (_, DbStatus::Deleting | DbStatus::Unknown) => {
+                    return Err(AcquireError::Unavailable("database unavailable"));
+                }
+                (Some(up), s) if servable(s) => up.clone(),
+                _ => {
+                    if wait_change(&mut routes_rx, hold_deadline).await {
+                        continue;
+                    }
+                    return Err(AcquireError::Unavailable("database unavailable"));
+                }
+            };
+            let Some(creds) = route.roles.get(&**role) else {
+                tracing::warn!(db_ref = %self.db_ref, role = %role, "no upstream credentials for the role");
+                return Err(AcquireError::Unavailable("database unavailable"));
+            };
+            let addr = woke_addr.as_ref().filter(|(i, _)| *i == up.instance_id).map(|(_, a)| *a).unwrap_or(up.addr);
+
+            // A database known to be asleep is woken before trying it.
+            let skip_connect = route.status == DbStatus::Sleeping && wake_deadline.is_none() && up.wake.is_some();
+            let result = if skip_connect {
+                Err(ConnectError::Unreachable(std::io::ErrorKind::NotConnected.into()))
+            } else {
+                attempts += 1;
+                server::connect(addr, role, creds, generation, cfg.upstream_connect_timeout, Duration::from_secs(10))
+                    .await
+            };
+            match result {
+                Ok(conn) => {
+                    self.welcome
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(role.clone(), Arc::new(conn.state.params.clone()));
+                    if leader {
+                        let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        self.stats.record_wake(ms);
+                    }
+                    return Ok(conn);
+                }
+                Err(ConnectError::Unreachable(e)) => {
+                    if route.status == DbStatus::Failed || up.wake.is_none() {
+                        tracing::info!(db_ref = %self.db_ref, error = %e, "upstream unreachable and not wakeable");
+                        let deadline = tokio::time::Instant::now() + cfg.failed_hold_timeout;
+                        if wait_change(&mut routes_rx, deadline.min(hold_deadline)).await {
+                            continue;
+                        }
+                        return Err(AcquireError::Unavailable("database unavailable"));
+                    }
+                    let now = Instant::now();
+                    let deadline = *wake_deadline.get_or_insert(now + cfg.wake_retry_window);
+                    if now >= deadline {
+                        return Err(AcquireError::Unavailable("database unavailable"));
+                    }
+                    let (outcome, started_it) = router.waker.wake(&self.db_ref, &up).await;
+                    leader |= started_it;
+                    match outcome {
+                        WakeOutcome::Ready { addr, .. } => woke_addr = Some((up.instance_id.clone(), addr)),
+                        WakeOutcome::NotWakeable => {
+                            if wait_change(&mut routes_rx, hold_deadline).await {
+                                continue;
+                            }
+                            return Err(AcquireError::Unavailable("database unavailable"));
+                        }
+                        WakeOutcome::Failed(_) => {
+                            let pause = Duration::from_millis(100 * u64::from(attempts.clamp(1, 10)));
+                            tokio::time::sleep(pause.min(deadline.saturating_duration_since(Instant::now()))).await;
+                        }
+                    }
+                }
+                Err(ConnectError::Starting) => {
+                    let now = Instant::now();
+                    let deadline = *wake_deadline.get_or_insert(now + cfg.wake_retry_window);
+                    if now >= deadline {
+                        return Err(AcquireError::Unavailable("database unavailable"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(ConnectError::Server(fields)) => return Err(AcquireError::Upstream(fields)),
+                Err(e) => {
+                    tracing::warn!(db_ref = %self.db_ref, role = %role, error = %e, "cannot open a server connection");
+                    return Err(AcquireError::Unavailable("database unavailable"));
+                }
+            }
+        }
+    }
+}
+
+/// Waits for a routes change until `deadline`. `false` on timeout.
+async fn wait_change(rx: &mut tokio::sync::watch::Receiver<u64>, deadline: tokio::time::Instant) -> bool {
+    matches!(tokio::time::timeout_at(deadline, rx.changed()).await, Ok(Ok(())))
+}
+
+enum Step {
+    Got(ServerConn),
+    Open(Option<ServerConn>),
+    Wait(oneshot::Receiver<Grant>),
+}
+
+/// All pools, by database ref.
+#[derive(Default)]
+pub struct Pools {
+    map: Mutex<HashMap<Arc<str>, Arc<DbPool>>>,
+}
+
+impl Pools {
+    /// The pool for `db_ref` as of the current snapshot (`None` if the
+    /// database is no longer routed).
+    pub fn get_or_create(&self, router: &Router, db_ref: &str) -> Option<Arc<DbPool>> {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let route = router.routes.get(db_ref)?;
+        if let Some(p) = map.get(db_ref) {
+            return Some(p.clone());
+        }
+        let pool = Arc::new(DbPool::new(route));
+        map.insert(pool.db_ref.clone(), pool.clone());
+        Some(pool)
+    }
+
+    pub fn all(&self) -> Vec<Arc<DbPool>> {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect()
+    }
+
+    /// Applies a new snapshot to existing pools.
+    pub fn apply(&self, snapshot: &Snapshot) {
+        let mut removed = Vec::new();
+        let mut updated = Vec::new();
+        {
+            let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|r, pool| match snapshot.databases.get(&**r) {
+                Some(route) => {
+                    updated.push((pool.clone(), route.clone()));
+                    true
+                }
+                None => {
+                    removed.push(pool.clone());
+                    false
+                }
+            });
+        }
+        for (pool, route) in updated {
+            pool.update_route(route);
+        }
+        for pool in removed {
+            tracing::info!(db_ref = %pool.db_ref, "database removed from the routes");
+            pool.close(KillReason::DatabaseRemoved);
+        }
+    }
+
+    /// Ends every session (shutdown).
+    pub fn kill_all(&self, reason: KillReason) {
+        for pool in self.all() {
+            pool.kill_sessions(|_| Some(reason));
+        }
+    }
+
+    pub fn reap_idle(&self, max_idle: Duration) -> usize {
+        self.all().iter().map(|p| p.reap_idle(max_idle)).sum()
+    }
+
+    /// Closes every idle server connection (shutdown).
+    pub fn close_all_idle(&self) -> usize {
+        self.reap_idle(Duration::ZERO)
+    }
+
+    pub fn expire_sessions(&self, now: SystemTime) -> usize {
+        self.all().iter().map(|p| p.expire_sessions(now)).sum()
+    }
+}
