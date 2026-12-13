@@ -214,3 +214,46 @@ pub async fn relay_encryption_requests_are_declined(env: Arc<Env>) -> TestResult
     h.stop().await;
     Ok(())
 }
+
+/// Unified Auth: `platform` is reachable through a trusted preamble on the
+/// `control` listener only, and only where the snapshot has its keys.
+pub async fn platform_role_trusted_only(env: Arc<Env>) -> TestResult {
+    let platform_pw = new_password();
+    let platform_keys = Keys::derive(&platform_pw, 4096);
+    env.pg.create_role("platform", &platform_keys, "").await?;
+    let (mut db, _) = env.database(2);
+    db.roles.push(("platform".into(), platform_keys));
+    let (without, _) = env.database(1);
+    env.cp.add(db.clone());
+    env.cp.add(without.clone());
+    let h = env.router(&[]).await?;
+    let cp_cert = env.pki.control_plane();
+    let trusted = |r: &str| format!(r#"{{"mode":"trusted","ref":"{r}","role":"platform"}}"#);
+
+    // Accepted: logged in upstream with the snapshot's `platform` keys.
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &trusted(&db.db_ref)).await.map_err(err("tls"))?;
+    let c = connect_raw(tls, "ignored", None).await.map_err(err("platform login"))?;
+    let who: String = c.query_one("SELECT current_user::text", &[]).await.map_err(err("query"))?.get(0);
+    ensure(who == "platform", format!("logged in as {who}"))?;
+    drop(c);
+
+    // A database whose snapshot has no `platform` entry: refused.
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &trusted(&without.db_ref)).await.map_err(err("tls"))?;
+    let e = connect_raw(tls, "ignored", None).await.err().ok_or("platform without keys accepted")?;
+    ensure(sqlstate(&e) == "28000", sqlstate(&e))?;
+
+    // `pg` listener, even with the role's real password: no such login.
+    let e = h.connect(&user("platform", &db), &platform_pw).await.err().ok_or("platform on the pg listener")?;
+    ensure(sqlstate(&e) == "28P01", sqlstate(&e))?;
+
+    // Relay mode: neither as a login nor as a preamble role.
+    let relay = format!(r#"{{"mode":"relay","ref":"{}"}}"#, db.db_ref);
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &relay).await.map_err(err("tls"))?;
+    let e = connect_raw(tls, &user("platform", &db), Some(&platform_pw)).await.err().ok_or("platform over relay")?;
+    ensure(sqlstate(&e) == "28P01", sqlstate(&e))?;
+    let relay_role = format!(r#"{{"mode":"relay","ref":"{}","role":"platform"}}"#, db.db_ref);
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &relay_role).await.map_err(err("tls"))?;
+    ensure(connect_raw(tls, "ignored", None).await.is_err(), "relay preamble with role platform accepted")?;
+    h.stop().await;
+    Ok(())
+}

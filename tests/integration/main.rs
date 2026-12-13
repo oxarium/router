@@ -63,6 +63,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         control::relay_tunnel,
         control::refused_client_certificates,
         control::relay_encryption_requests_are_declined,
+        control::platform_role_trusted_only,
         wake::wake_and_coalescing,
         wake::wake_errors,
         wake::hold_during_restoring,
