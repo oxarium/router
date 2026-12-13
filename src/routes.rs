@@ -120,6 +120,8 @@ pub struct DbRoute {
     pub max_clients: usize,
     pub roles: HashMap<String, RoleCreds>,
     pub logins: HashMap<String, Arc<Login>>,
+    /// Traffic-control rules (#37); `None`: no control.
+    pub traffic: Option<Arc<crate::traffic::Rules>>,
 }
 
 impl std::fmt::Debug for DbRoute {
@@ -132,6 +134,7 @@ impl std::fmt::Debug for DbRoute {
             .field("max_clients", &self.max_clients)
             .field("roles", &self.roles.keys().collect::<Vec<_>>())
             .field("logins", &self.logins.keys().collect::<Vec<_>>())
+            .field("traffic", &self.traffic)
             .finish()
     }
 }
@@ -175,6 +178,9 @@ struct RawDatabase {
     roles: HashMap<String, RawRole>,
     #[serde(default)]
     logins: Vec<RawLogin>,
+    /// Read leniently: a bad block is ignored, never the database (#37).
+    #[serde(default)]
+    traffic: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -364,6 +370,14 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         let login = Login { user: l.user.clone(), role: l.role, mode, verifier, expires_at };
         logins.insert(l.user, Arc::new(login));
     }
+    let traffic = match raw.traffic.as_ref().filter(|v| !v.is_null()).map(crate::traffic::parse) {
+        Some(Ok(rules)) => Some(Arc::new(rules)),
+        Some(Err(e)) => {
+            tracing::warn!(db_ref = %raw.db_ref, error = %e, "traffic rules ignored");
+            None
+        }
+        None => None,
+    };
     Ok(DbRoute {
         db_ref: raw.db_ref,
         database_id: raw.database_id,
@@ -373,6 +387,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         max_clients: raw.pool.max_clients as usize,
         roles,
         logins,
+        traffic,
     })
 }
 

@@ -27,6 +27,7 @@ pub mod session;
 pub mod sockopt;
 pub mod stats;
 pub mod tls;
+pub mod traffic;
 pub mod wake;
 
 use std::sync::Arc;
