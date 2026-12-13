@@ -98,6 +98,8 @@ pub struct DbSpec {
     pub logins: Vec<LoginSpec>,
     /// Include `server_key` in `roles` (an extension the contract lacks).
     pub role_server_keys: bool,
+    /// The `traffic` block (database.md "Traffic control").
+    pub traffic: Option<Value>,
 }
 
 impl DbSpec {
@@ -140,6 +142,7 @@ impl DbSpec {
             "pool": { "size": self.pool_size, "max_clients": self.max_clients },
             "roles": Value::Object(roles),
             "logins": logins,
+            "traffic": self.traffic,
         })
     }
 }

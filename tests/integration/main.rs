@@ -61,6 +61,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         robustness::session_expiry,
         robustness::upstream_change_ends_session_clients,
         robustness::reports_and_health,
+        robustness::traffic_control,
         control::trusted_console,
         control::relay_tunnel,
         control::refused_client_certificates,

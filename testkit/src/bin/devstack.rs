@@ -209,6 +209,7 @@ impl Stack {
             roles: self.roles.clone(),
             logins,
             role_server_keys: true,
+            traffic: None,
         };
         (spec, pw)
     }

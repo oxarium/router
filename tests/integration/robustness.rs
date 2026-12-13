@@ -336,3 +336,77 @@ pub async fn reports_and_health(env: Arc<Env>) -> TestResult {
     let _ = connect_config;
     Ok(())
 }
+
+/// #37: class budgets refuse at once with 53000 (the client stays usable),
+/// warn mode lets through, deny rules block simple and extended queries.
+pub async fn traffic_control(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(4);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let deny = oxarium_router::traffic::statement_hash(b"SELECT 42");
+    let rules = |mode: &str| {
+        serde_json::json!({
+            "mode": mode,
+            "classes": [{ "name": "reports", "application_name": "metabase", "max_active": 1 }],
+            "deny": [deny],
+        })
+    };
+    let generation = env.cp.modify(&db.db_ref, |d| d.traffic = Some(rules("enforce")));
+    h.wait_generation(generation).await?;
+    let metabase = || {
+        let mut c = h.config(&user("app", &db), &pw["app"]);
+        c.application_name("metabase");
+        c
+    };
+    let a = connect_config(&metabase()).await.map_err(err("a"))?;
+    let b = connect_config(&metabase()).await.map_err(err("b"))?;
+    a.simple_query("BEGIN").await.map_err(err("begin"))?;
+    a.simple_query("SELECT 1").await.map_err(err("a in its transaction"))?;
+    let e = b.simple_query("SELECT 1").await.err().ok_or("over budget but served")?;
+    ensure(sqlstate(&e) == "53000", sqlstate(&e))?;
+    let e = b.query("SELECT $1::int", &[&1i32]).await.err().ok_or("extended over budget but served")?;
+    ensure(sqlstate(&e) == "53000", sqlstate(&e))?;
+    a.simple_query("COMMIT").await.map_err(err("commit"))?;
+    b.simple_query("SELECT 1").await.map_err(err("b after the budget freed"))?;
+    b.query("SELECT $1::int", &[&2i32]).await.map_err(err("b extended after"))?;
+
+    // Deny: simple and extended, in any class; the client goes on.
+    let other = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("other"))?;
+    let e = other.simple_query("SELECT   42").await.err().ok_or("denied statement ran")?;
+    ensure(sqlstate(&e) == "53000", sqlstate(&e))?;
+    let e = other.query("/* route='x' */ SELECT 42", &[]).await.err().ok_or("denied prepared statement ran")?;
+    ensure(sqlstate(&e) == "53000", sqlstate(&e))?;
+    other.simple_query("SELECT 43").await.map_err(err("other after deny"))?;
+    other.simple_query("CREATE TEMP TABLE IF NOT EXISTS t (x int)").await.map_err(err("ddl is exempt"))?;
+
+    // Warn mode: over budget goes through.
+    let generation = env.cp.modify(&db.db_ref, |d| d.traffic = Some(rules("warn")));
+    h.wait_generation(generation).await?;
+    a.simple_query("BEGIN").await.map_err(err("begin 2"))?;
+    a.simple_query("SELECT 1").await.map_err(err("a again"))?;
+    b.simple_query("SELECT 1").await.map_err(err("warn mode lets b through"))?;
+    a.simple_query("COMMIT").await.map_err(err("commit 2"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let sum = |k: &str| -> u64 {
+            env.cp
+                .reports()
+                .iter()
+                .filter_map(|r| r["databases"].as_array())
+                .flatten()
+                .filter(|d| d["ref"] == db.db_ref.as_str())
+                .filter_map(|d| d["traffic"][k].as_u64())
+                .sum()
+        };
+        if sum("rejected") >= 2 && sum("denied") >= 2 && sum("warned") >= 1 {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("traffic counters: {} {} {}", sum("rejected"), sum("denied"), sum("warned")));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    h.stop().await;
+    Ok(())
+}

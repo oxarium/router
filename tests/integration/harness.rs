@@ -87,6 +87,7 @@ impl Env {
             roles: self.role_keys(),
             logins,
             role_server_keys: true,
+            traffic: None,
         };
         (spec, passwords)
     }
