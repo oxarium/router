@@ -81,6 +81,9 @@ pub struct ServerConn {
     pub last_used: Instant,
     /// Read buffer (empty whenever the connection is idle in the pool).
     pub rbuf: BytesMut,
+    /// Held by a session-mode client (counted against the pool's session
+    /// cap until released).
+    pub session: bool,
 }
 
 impl fmt::Debug for ServerConn {
@@ -294,6 +297,7 @@ async fn startup(
                     },
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),
+                    session: false,
                 });
             }
             _ => return Err(ConnectError::Protocol("unexpected message during startup")),

@@ -42,6 +42,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         pooling::transaction_pooling_many_clients,
         pooling::tracked_parameters_follow_the_client,
         pooling::untracked_set_does_not_leak,
+        pooling::session_clients_are_capped,
         pooling::prepared_statements_reprepared_on_another_server,
         pooling::statement_names_do_not_collide,
         pooling::session_mode_discard_all,

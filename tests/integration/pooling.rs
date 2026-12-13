@@ -108,6 +108,34 @@ pub async fn untracked_set_does_not_leak(env: Arc<Env>) -> TestResult {
     Ok(())
 }
 
+/// Session-mode clients hold at most `pool_size - 2` connections; the next
+/// one gets `53300` at once and transaction-mode clients keep working.
+pub async fn session_clients_are_capped(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(4);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let m1 = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("m1"))?;
+    let m2 = h.connect(&user("readonly", &db), &pw["readonly"]).await.map_err(err("m2"))?;
+    let started = Instant::now();
+    let e = h.connect(&user("migration", &db), &pw["migration"]).await.err().ok_or("third session admitted")?;
+    ensure(sqlstate(&e) == "53300", format!("third session: {}", sqlstate(&e)))?;
+    ensure(started.elapsed() < Duration::from_secs(5), "the session cap must not queue")?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("app"))?;
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("app 2"))?;
+    a.simple_query("BEGIN").await.map_err(err("begin"))?;
+    a.simple_query("SELECT 1").await.map_err(err("a in transaction"))?;
+    b.simple_query("SELECT 1").await.map_err(err("b next to two sessions and a transaction"))?;
+    a.simple_query("COMMIT").await.map_err(err("commit"))?;
+    // A session that ends frees its share.
+    drop(m1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let m3 = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("m3 after m1 left"))?;
+    m3.simple_query("SELECT 1").await.map_err(err("m3"))?;
+    m2.simple_query("SELECT 1").await.map_err(err("m2"))?;
+    h.stop().await;
+    Ok(())
+}
+
 pub async fn prepared_statements_reprepared_on_another_server(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(2);
     env.cp.add(db.clone());

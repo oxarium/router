@@ -443,6 +443,7 @@ fn acquire_error(e: &AcquireError) -> (String, String) {
             ("57P03".to_owned(), "the database is starting or unavailable, retry shortly".to_owned())
         }
         AcquireError::Upstream(f) => (f.code.clone(), f.message.clone()),
+        AcquireError::SessionLimit => ("53300".to_owned(), "too many session connections for this database".to_owned()),
     }
 }
 
@@ -588,7 +589,7 @@ async fn setup<C: ClientIo>(
             }
         }
         PoolMode::Session => {
-            let mut conn = match Box::pin(pool.acquire(&router, &role)).await {
+            let mut conn = match Box::pin(pool.acquire_session(&router, &role)).await {
                 Ok(c) => c,
                 Err(e) => {
                     pool.stats.error();

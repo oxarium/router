@@ -113,6 +113,8 @@ pub enum AcquireError {
     Upstream(ErrorFields),
     /// The pool was closed (database removed).
     Gone,
+    /// Session-mode clients already hold their share of the pool (`53300`).
+    SessionLimit,
 }
 
 enum Grant {
@@ -133,6 +135,14 @@ struct PoolState {
     waiters: VecDeque<Waiter>,
     upstream_gen: u64,
     closed: bool,
+    /// Connections held (or being acquired) by session-mode clients.
+    session_held: usize,
+}
+
+/// Most connections session-mode clients may hold: all but two, so
+/// transaction-mode traffic always has two (at least one for tiny pools).
+pub fn session_cap(pool_size: usize) -> usize {
+    if pool_size > 2 { pool_size - 2 } else { 1 }
 }
 
 impl PoolState {
@@ -229,6 +239,7 @@ impl DbPool {
                 waiters: VecDeque::new(),
                 upstream_gen: 1,
                 closed: false,
+                session_held: 0,
             }),
             route: RwLock::new(route),
             welcome: Mutex::new(HashMap::new()),
@@ -414,6 +425,31 @@ impl DbPool {
         }
     }
 
+    /// Takes a server connection for a session-mode client, which holds it
+    /// until it disconnects: refused at once with
+    /// [`AcquireError::SessionLimit`] when session clients already hold
+    /// [`session_cap`] connections.
+    pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+        {
+            let mut st = self.lock();
+            if st.session_held >= session_cap(st.size) {
+                return Err(AcquireError::SessionLimit);
+            }
+            st.session_held += 1;
+        }
+        match self.acquire(router, role).await {
+            Ok(mut conn) => {
+                conn.session = true;
+                Ok(conn)
+            }
+            Err(e) => {
+                let mut st = self.lock();
+                st.session_held = st.session_held.saturating_sub(1);
+                Err(e)
+            }
+        }
+    }
+
     /// Returns a connection. `reusable`: its state is known to be clean.
     pub fn release(&self, mut conn: ServerConn, reusable: bool) {
         conn.shrink();
@@ -421,6 +457,9 @@ impl DbPool {
         let mut to_close = None;
         {
             let mut st = self.lock();
+            if std::mem::take(&mut conn.session) {
+                st.session_held = st.session_held.saturating_sub(1);
+            }
             if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
                 st.total -= 1;
                 to_close = Some(conn);
@@ -688,5 +727,18 @@ impl Pools {
 
     pub fn expire_sessions(&self, now: SystemTime) -> usize {
         self.all().iter().map(|p| p.expire_sessions(now)).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_cap;
+
+    #[test]
+    fn session_clients_leave_two_connections_to_transactions() {
+        assert_eq!(session_cap(5), 3, "free tier");
+        assert_eq!(session_cap(15), 13, "paid tier");
+        assert_eq!(session_cap(2), 1);
+        assert_eq!(session_cap(1), 1);
     }
 }
