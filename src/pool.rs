@@ -173,6 +173,12 @@ pub struct DbStats {
     pub clients: AtomicUsize,
     pub errors: AtomicU64,
     wakes: Mutex<Vec<u32>>,
+    /// How long a transaction-mode client held a server connection (#42).
+    pub transactions: crate::stats::Histogram,
+    /// How long a client waited for a server connection (#42).
+    pub queue_wait: crate::stats::Histogram,
+    /// Bytes written to clients, protocol framing included (#42).
+    pub bytes_to_client: AtomicU64,
 }
 
 impl DbStats {

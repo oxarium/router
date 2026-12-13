@@ -25,6 +25,7 @@ pub mod scram;
 pub mod server;
 pub mod session;
 pub mod sockopt;
+pub mod stats;
 pub mod tls;
 pub mod wake;
 
