@@ -133,6 +133,12 @@ pub struct Pump<C> {
     pub written: u64,
     /// When the attached server connection was taken (transaction latency).
     pub attached_at: Option<std::time::Instant>,
+    /// The traffic class slot of the current transaction (#37).
+    pub traffic: Option<crate::traffic::Slot>,
+    /// A refused extended-protocol batch: messages are dropped up to its
+    /// `Sync`, answered with `ReadyForQuery` (#37).
+    pub discard_until_sync: bool,
+    discard_left: usize,
 }
 
 impl<C: ClientIo> Pump<C> {
@@ -162,6 +168,9 @@ impl<C: ClientIo> Pump<C> {
             ctl,
             written: 0,
             attached_at: None,
+            traffic: None,
+            discard_until_sync: false,
+            discard_left: 0,
         }
     }
 
@@ -322,6 +331,16 @@ impl<C: ClientIo> Pump<C> {
                 self.progress = true;
                 continue;
             }
+            if self.discard_left > 0 {
+                let n = self.cin.len().min(self.discard_left);
+                if n == 0 {
+                    return Ok(None);
+                }
+                self.cin.advance(n);
+                self.discard_left -= n;
+                self.progress = true;
+                continue;
+            }
             let Some(h) = read_header(&self.cin, self.max_message).map_err(PumpError::Client)? else {
                 return Ok(None);
             };
@@ -347,6 +366,21 @@ impl<C: ClientIo> Pump<C> {
             }
             let total = h.total_len();
             let whole = self.cin.len() >= total;
+            if self.discard_until_sync && self.server.is_none() {
+                if !whole {
+                    self.discard_left = total - self.cin.len();
+                    self.cin.clear();
+                    self.progress = true;
+                    continue;
+                }
+                self.cin.advance(total);
+                if h.tag == frontend::SYNC {
+                    self.discard_until_sync = false;
+                    backend::put_ready(&mut self.cout, b'I');
+                }
+                self.progress = true;
+                continue;
+            }
 
             if self.server.is_none() {
                 if !whole {

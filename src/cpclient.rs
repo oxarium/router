@@ -202,6 +202,16 @@ struct DbReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_wait: Option<LatencyStats>,
     bytes_to_client: u64,
+    /// Traffic control since the last report (#37), left out when all 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic: Option<TrafficStats>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+pub struct TrafficStats {
+    pub rejected: u64,
+    pub warned: u64,
+    pub denied: u64,
 }
 
 /// Milliseconds with three decimals (nearest rank, within 6.25 %; `max_ms`
@@ -265,6 +275,12 @@ pub async fn run_reports(router: Arc<Router>) {
             let txns = pool.stats.transactions.take();
             let queue = pool.stats.queue_wait.take();
             let bytes = pool.stats.bytes_to_client.swap(0, Ordering::Relaxed);
+            let traffic = TrafficStats {
+                rejected: pool.stats.traffic_rejected.swap(0, Ordering::Relaxed),
+                warned: pool.stats.traffic_warned.swap(0, Ordering::Relaxed),
+                denied: pool.stats.traffic_denied.swap(0, Ordering::Relaxed),
+            };
+            let traffic_seen = traffic.rejected + traffic.warned + traffic.denied > 0;
             let (servers, waiting) = pool.gauges();
             if clients > 0
                 || servers > 0
@@ -274,6 +290,7 @@ pub async fn run_reports(router: Arc<Router>) {
                 || txns.count > 0
                 || queue.count > 0
                 || bytes > 0
+                || traffic_seen
             {
                 databases.push(DbReport {
                     db_ref: pool.db_ref.to_string(),
@@ -285,9 +302,10 @@ pub async fn run_reports(router: Arc<Router>) {
                     transactions: latency_stats(&txns),
                     queue_wait: latency_stats(&queue),
                     bytes_to_client: bytes,
+                    traffic: traffic_seen.then_some(traffic),
                 });
             }
-            taken.push((pool.clone(), wakes, errors, txns, queue, bytes));
+            taken.push((pool.clone(), wakes, errors, txns, queue, bytes, traffic));
         }
         let report = Report { router_version: env!("CARGO_PKG_VERSION"), databases };
         let body = match serde_json::to_vec(&report) {
@@ -304,7 +322,10 @@ pub async fn run_reports(router: Arc<Router>) {
                 Err(e) => tracing::debug!(error = %e, "stats report failed"),
             }
             // Count them in the next report instead.
-            for (pool, wakes, errors, txns, queue, bytes) in taken {
+            for (pool, wakes, errors, txns, queue, bytes, traffic) in taken {
+                pool.stats.traffic_rejected.fetch_add(traffic.rejected, Ordering::Relaxed);
+                pool.stats.traffic_warned.fetch_add(traffic.warned, Ordering::Relaxed);
+                pool.stats.traffic_denied.fetch_add(traffic.denied, Ordering::Relaxed);
                 pool.stats.restore_wakes(wakes);
                 pool.stats.errors.fetch_add(errors, Ordering::Relaxed);
                 pool.stats.transactions.restore(&txns);

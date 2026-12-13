@@ -179,6 +179,12 @@ pub struct DbStats {
     pub queue_wait: crate::stats::Histogram,
     /// Bytes written to clients, protocol framing included (#42).
     pub bytes_to_client: AtomicU64,
+    /// Traffic control (#37): active transactions per class, and what was
+    /// refused, let through over budget, or denied.
+    pub traffic_active: crate::traffic::Active,
+    pub traffic_rejected: AtomicU64,
+    pub traffic_warned: AtomicU64,
+    pub traffic_denied: AtomicU64,
 }
 
 impl DbStats {

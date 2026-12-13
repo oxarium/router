@@ -135,6 +135,12 @@ closes its server connections.
   * an upstream change ends the session-mode clients on the old upstream;
   * transaction-mode clients move over at their next transaction.
 
+  Traffic control (when the database has rules): each transaction of a
+  transaction-mode client is classed by `application_name` and a SQLCommenter
+  tag; a class over its `max_active` is refused at once with `53000` (or let
+  through with a `NOTICE` in warn mode), and statements on the deny list are
+  refused. DDL and session-mode clients are exempt.
+
   A report with client counts, errors, wake latencies, transaction latency
   and queue wait (p50, p99, p99.9 and max) and bytes sent to clients goes to
   the control plane every 10 s.

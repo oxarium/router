@@ -681,6 +681,7 @@ async fn run<C: ClientIo>(
             pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut pump.written), Ordering::Relaxed);
         }
         match event {
+            Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
             Ok(Event::NeedServer) => match Box::pin(pool.acquire(router, role)).await {
                 Ok(mut conn) => {
                     let now = std::time::Instant::now();
@@ -710,6 +711,7 @@ async fn run<C: ClientIo>(
             },
             Ok(Event::Release) => {
                 let Some(conn) = pump.detach() else { continue };
+                pump.traffic = None;
                 if let Some(at) = pump.attached_at.take() {
                     pool.stats.transactions.record(at.elapsed());
                 }
@@ -759,6 +761,61 @@ async fn run<C: ClientIo>(
                 fatal(&mut pump.client, &mut pump.cout, "08006", "server protocol error").await;
                 return Ended::Server;
             }
+        }
+    }
+}
+
+/// Traffic control at the start of a transaction (#37, database.md
+/// "Traffic control"): `true` when the transaction was refused and answered
+/// (`53000`); otherwise it goes on, counted in its class (with a `NOTICE`
+/// when over budget in `warn` mode).
+fn traffic_refused<C: ClientIo>(pool: &DbPool, pump: &mut Pump<C>) -> bool {
+    use crate::traffic::{self, Verdict};
+    let Some(rules) = pool.route().traffic.clone() else { return false };
+    let Ok(Some(h)) = proto::read_header(&pump.cin, usize::MAX) else { return false };
+    let total = h.total_len();
+    let end = pump.cin.len().min(total);
+    let text = traffic::statement_text(h.tag, pump.cin.get(5..end).unwrap_or_default());
+    let verdict = traffic::check(&rules, pump.cs.wanted.get("application_name"), text);
+    // Answerable without a server: a whole simple query, or an extended
+    // batch (dropped up to its `Sync`).
+    let extended =
+        matches!(h.tag, frontend::PARSE | frontend::BIND | frontend::DESCRIBE | frontend::EXECUTE | frontend::CLOSE);
+    let refusable = pump.cin.len() >= total && (h.tag == frontend::QUERY || extended);
+    let refuse = |pump: &mut Pump<C>, message: &str| {
+        backend::put_error(&mut pump.cout, Severity::Error, "53000", message);
+        pump.cin.advance(total);
+        if extended {
+            pump.discard_until_sync = true;
+        } else {
+            backend::put_ready(&mut pump.cout, b'I');
+        }
+    };
+    match verdict {
+        Verdict::Pass => false,
+        Verdict::Deny if refusable => {
+            pool.stats.traffic_denied.fetch_add(1, Ordering::Relaxed);
+            refuse(pump, "statement blocked by a deny rule");
+            true
+        }
+        Verdict::Deny => false,
+        Verdict::Class(class) => {
+            let (slot, within) = traffic::take(&pool.stats.traffic_active, &class);
+            if within {
+                pump.traffic = Some(slot);
+                return false;
+            }
+            let message = format!("traffic class {} is at its limit ({} active)", class.name, class.max_active);
+            if rules.enforce && refusable {
+                drop(slot);
+                pool.stats.traffic_rejected.fetch_add(1, Ordering::Relaxed);
+                refuse(pump, &message);
+                return true;
+            }
+            pool.stats.traffic_warned.fetch_add(1, Ordering::Relaxed);
+            backend::put_warning(&mut pump.cout, "53000", &message);
+            pump.traffic = Some(slot);
+            false
         }
     }
 }
