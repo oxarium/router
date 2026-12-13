@@ -230,7 +230,9 @@ async fn handshake<C: ClientIo>(
     let found = split_user(&user).and_then(|(login, db_ref)| {
         let route = snapshot.databases.get(db_ref)?;
         let l = route.logins.get(login)?;
-        if l.expired(now) {
+        // The snapshot parser already refuses such logins; `platform` is
+        // reachable only through a trusted preamble.
+        if l.expired(now) || l.role == routes::PLATFORM_ROLE {
             return None;
         }
         if let Entry::Relay { db_ref: allowed } = entry
