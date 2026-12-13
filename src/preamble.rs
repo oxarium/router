@@ -3,6 +3,11 @@
 //!
 //! * `{"mode":"trusted","ref":"…","role":"readonly"|"migration"}`: the
 //!   console; no client authentication.
+//! * `{"mode":"trusted","ref":"…","role":"platform"}`: the auth runtime
+//!   (Unified Auth) on a Workspace DB; upstream as the snapshot's
+//!   `platform` role. This line is the only way to reach that role: the `pg`
+//!   listener and relay mode authenticate against `logins`, which never
+//!   carry it.
 //! * `{"mode":"relay","ref":"…"}`: a CLI tunnel; SCRAM with session logins of
 //!   that database only.
 //!
@@ -11,7 +16,7 @@
 
 use serde::Deserialize;
 
-use crate::routes::valid_ref;
+use crate::routes::{PLATFORM_ROLE, valid_ref};
 use crate::session::Entry;
 
 /// Largest preamble line, newline included.
@@ -51,10 +56,10 @@ pub fn parse(line: &[u8]) -> Result<Entry, PreambleError> {
         return Err(PreambleError("invalid database ref"));
     }
     match (raw.mode.as_str(), raw.role) {
-        ("trusted", Some(role)) if role == "readonly" || role == "migration" => {
+        ("trusted", Some(role)) if role == "readonly" || role == "migration" || role == PLATFORM_ROLE => {
             Ok(Entry::Trusted { db_ref: raw.db_ref, role })
         }
-        ("trusted", _) => Err(PreambleError("trusted mode needs role readonly or migration")),
+        ("trusted", _) => Err(PreambleError("trusted mode needs role readonly, migration or platform")),
         ("relay", None) => Ok(Entry::Relay { db_ref: raw.db_ref }),
         ("relay", Some(_)) => Err(PreambleError("relay mode takes no role")),
         _ => Err(PreambleError("unknown preamble mode")),
@@ -76,6 +81,10 @@ mod tests {
             Entry::Trusted { db_ref: "abcdefghij0123".into(), role: "migration".into() }
         );
         assert_eq!(
+            parse(br#"{"mode":"trusted","ref":"abcdefghij0123","role":"platform"}"#).unwrap(),
+            Entry::Trusted { db_ref: "abcdefghij0123".into(), role: "platform".into() }
+        );
+        assert_eq!(
             parse(b"{\"ref\":\"abcdefghij0123\",\"mode\":\"relay\"}\r\n").unwrap(),
             Entry::Relay { db_ref: "abcdefghij0123".into() }
         );
@@ -83,8 +92,11 @@ mod tests {
 
     #[test]
     fn refused() {
-        let cases: [&[u8]; 11] = [
+        let cases: [&[u8]; 14] = [
             br#"{"mode":"trusted","ref":"abcdefghij0123","role":"app"}"#,
+            br#"{"mode":"relay","ref":"abcdefghij0123","role":"platform"}"#,
+            br#"{"mode":"trusted","ref":"abcdefghij0123","role":"Platform"}"#,
+            br#"{"mode":"trusted","ref":"abcdefghij0123","role":"platform "}"#,
             br#"{"mode":"trusted","ref":"abcdefghij0123"}"#,
             br#"{"mode":"relay","ref":"abcdefghij0123","role":"readonly"}"#,
             br#"{"mode":"admin","ref":"abcdefghij0123"}"#,
