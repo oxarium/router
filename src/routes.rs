@@ -252,8 +252,19 @@ pub fn valid_name(n: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// The control plane's own role in a Workspace DB (Unified Auth). It has
+/// upstream credentials in `roles` and never a login: only the `control`
+/// listener's trusted mode may use it.
+pub const PLATFORM_ROLE: &str = "platform";
+
+/// Roles a login (and so a tenant) may use.
 fn valid_role(r: &str) -> bool {
     matches!(r, "app" | "migration" | "readonly") || r.strip_prefix("project_").is_some_and(valid_ref)
+}
+
+/// Roles the router may log in upstream as: the tenant roles and `platform`.
+fn valid_upstream_role(r: &str) -> bool {
+    valid_role(r) || r == PLATFORM_ROLE
 }
 
 fn decode_key(field: &str, b64: &str) -> Result<Key, RouteError> {
@@ -310,7 +321,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
     }
     let mut roles = HashMap::with_capacity(raw.roles.len());
     for (name, r) in raw.roles {
-        if !valid_role(&name) {
+        if !valid_upstream_role(&name) {
             return Err(err("invalid role name"));
         }
         let client_key = decode_key("client_key", &r.client_key)?;
@@ -319,7 +330,9 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
     }
     let mut logins = HashMap::with_capacity(raw.logins.len());
     for l in raw.logins {
-        if !valid_name(&l.user) || !valid_role(&l.role) {
+        // `platform` is never a login: neither as the role nor as the
+        // user name a client would type.
+        if !valid_name(&l.user) || l.user == PLATFORM_ROLE || !valid_role(&l.role) {
             return Err(err("invalid login or role name"));
         }
         let mode = match l.mode.as_deref() {
@@ -565,6 +578,40 @@ mod tests {
     }
 
     #[test]
+    fn platform_role_is_upstream_only() {
+        let snapshot = |logins: serde_json::Value| {
+            serde_json::json!({
+                "generation": 1,
+                "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                    "pool": { "size": 5, "max_clients": 200 },
+                    "roles": { "app": { "client_key": key_b64(1) },
+                               "platform": { "client_key": key_b64(2), "server_key": key_b64(3) } },
+                    "logins": logins }]
+            })
+            .to_string()
+        };
+        let scram = serde_json::json!({ "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                                         "stored_key": key_b64(4), "server_key": key_b64(5) });
+        let (snap, skipped) = parse_snapshot(snapshot(serde_json::json!([])).as_bytes()).unwrap();
+        assert!(skipped.is_empty());
+        let db = snap.databases.get("k3x9p2m7q4r8tz").unwrap();
+        assert_eq!(*db.roles[PLATFORM_ROLE].client_key, [2u8; 32]);
+        assert!(db.roles[PLATFORM_ROLE].server_key.is_some());
+        assert!(db.logins.is_empty());
+
+        // A login may neither use the role nor be named after it.
+        for login in [
+            serde_json::json!({ "user": "s_7hq2m4xk", "role": "platform", "scram": scram }),
+            serde_json::json!({ "user": "platform", "role": "platform", "scram": scram }),
+            serde_json::json!({ "user": "platform", "role": "app", "scram": scram }),
+        ] {
+            let (snap, skipped) = parse_snapshot(snapshot(serde_json::json!([login])).as_bytes()).unwrap();
+            assert!(snap.databases.is_empty(), "{login}");
+            assert_eq!(skipped, vec!["k3x9p2m7q4r8tz".to_owned()]);
+        }
+    }
+
+    #[test]
     fn names() {
         assert!(valid_ref("k3x9p2m7q4r8tz"));
         assert!(!valid_ref("3x9p2m7q4r8tzk"));
@@ -572,6 +619,9 @@ mod tests {
         assert!(!valid_ref("K3X9P2M7Q4R8TZ"));
         assert!(valid_role("project_k3x9p2m7q4r8tz"));
         assert!(!valid_role("postgres"));
+        assert!(!valid_role("platform"));
+        assert!(valid_upstream_role("platform"));
+        assert!(!valid_upstream_role("postgres"));
         assert!(valid_name("s_7hq2m4xk"));
         assert!(!valid_name("a.b"));
         assert_eq!(default_mode("s_x", "app"), PoolMode::Session);
