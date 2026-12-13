@@ -63,6 +63,10 @@ pub struct ServerState {
     pub statements: ServerStatements,
     /// Write buffer (empty whenever the connection is idle in the pool).
     pub wbuf: BytesMut,
+    /// A client changed a session setting (`SET`/`RESET` outside the
+    /// tracked parameters' bookkeeping): the connection must be reset
+    /// before another client uses it.
+    pub session_dirty: bool,
 }
 
 /// An authenticated server connection.
@@ -282,7 +286,12 @@ async fn startup(
                     addr,
                     upstream_gen,
                     cancel: Arc::new(CancelTarget::new(addr, pid, secret)),
-                    state: ServerState { params, statements: ServerStatements::default(), wbuf: BytesMut::new() },
+                    state: ServerState {
+                        params,
+                        statements: ServerStatements::default(),
+                        wbuf: BytesMut::new(),
+                        session_dirty: false,
+                    },
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),
                 });

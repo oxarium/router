@@ -61,6 +61,12 @@ struct LoggedIn {
     startup: Startup,
 }
 
+/// Brings a transaction-mode server connection back to its login defaults
+/// after a client changed a session setting (`RESET ALL` leaves the role
+/// alone, hence the first statement). Tracked parameters are applied again
+/// at the next attach as usual.
+const RESET_SESSION: &str = "SET SESSION AUTHORIZATION DEFAULT; RESET ALL";
+
 const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -395,6 +401,9 @@ async fn run_internal(conn: &mut ServerConn, sql: &str) -> Result<Result<(), Err
                     if tag == b"DISCARD ALL" || tag == b"DEALLOCATE ALL" {
                         conn.state.statements.clear();
                     }
+                    if tag == b"DISCARD ALL" {
+                        conn.state.session_dirty = false;
+                    }
                 }
                 backend::READY_FOR_QUERY => {
                     let status = backend::parse_ready(body).map_err(|_| ())?;
@@ -415,6 +424,16 @@ async fn run_internal(conn: &mut ServerConn, sql: &str) -> Result<Result<(), Err
         }
     };
     tokio::time::timeout(RESET_TIMEOUT, fut).await.map_err(|_| ())?
+}
+
+/// Resets a connection a client left with a changed session setting.
+/// `false`: the connection is unusable.
+async fn reset_session(conn: &mut ServerConn) -> bool {
+    let ok = matches!(run_internal(conn, RESET_SESSION).await, Ok(Ok(())));
+    if ok {
+        conn.state.session_dirty = false;
+    }
+    ok
 }
 
 fn acquire_error(e: &AcquireError) -> (String, String) {
@@ -681,7 +700,9 @@ async fn run<C: ClientIo>(
                     Some(t) if !t.is_quiet() => Box::pin(t.quiesce(CANCEL_FENCE_TIMEOUT)).await,
                     _ => true,
                 };
-                pool.release(conn, quiet);
+                let mut conn = conn;
+                let clean = quiet && (!conn.state.session_dirty || Box::pin(reset_session(&mut conn)).await);
+                pool.release(conn, clean);
             }
             Ok(Event::NeedBudget(bytes)) => {
                 let permits = bytes.div_ceil(BUDGET_UNIT).min(u32::MAX as usize) as u32;
@@ -762,6 +783,8 @@ async fn cleanup<C: ClientIo>(
     }
     if pump.mode == PoolMode::Session {
         steps.push("DISCARD ALL");
+    } else if conn.state.session_dirty {
+        steps.push(RESET_SESSION);
     }
     if needs_sync {
         // Close the open extended-protocol batch first.
@@ -798,6 +821,7 @@ async fn cleanup<C: ClientIo>(
             return;
         }
     }
+    conn.state.session_dirty = false;
     pool.release(conn, true);
 }
 
