@@ -79,6 +79,35 @@ pub async fn tracked_parameters_follow_the_client(env: Arc<Env>) -> TestResult {
     Ok(())
 }
 
+/// A session-level `SET` of an untracked setting in transaction mode must
+/// not follow the server connection to another client (a poisoned pool:
+/// random `25006`, or timeouts silently gone).
+pub async fn untracked_set_does_not_leak(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let a = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("a"))?;
+    let b = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("b"))?;
+    a.simple_query("SET default_transaction_read_only = on").await.map_err(err("set"))?;
+    a.simple_query("SET statement_timeout = '1234ms'").await.map_err(err("set"))?;
+    ensure(backend_pid(&a).await? == backend_pid(&b).await?, "pool size 1 but two backends")?;
+    let row = b
+        .query_one("SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout')", &[])
+        .await
+        .map_err(err("b inspect"))?;
+    let (ro, st): (String, String) = (row.get(0), row.get(1));
+    ensure(ro == "off", format!("default_transaction_read_only leaked to another client: {ro}"))?;
+    ensure(st != "1234ms", "statement_timeout leaked to another client")?;
+    // A tracked setting still follows its client after the reset.
+    a.simple_query("SET TimeZone = 'Asia/Jakarta'").await.map_err(err("set tz"))?;
+    let tz: String = a.query_one("SELECT current_setting('TimeZone')", &[]).await.map_err(err("tz"))?.get(0);
+    ensure(tz == "Asia/Jakarta", format!("TimeZone {tz}"))?;
+    let tz: String = b.query_one("SELECT current_setting('TimeZone')", &[]).await.map_err(err("tz b"))?.get(0);
+    ensure(tz != "Asia/Jakarta", format!("a's TimeZone leaked to b: {tz}"))?;
+    h.stop().await;
+    Ok(())
+}
+
 pub async fn prepared_statements_reprepared_on_another_server(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(2);
     env.cp.add(db.clone());
