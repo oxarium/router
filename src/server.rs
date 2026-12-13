@@ -171,6 +171,7 @@ pub async fn connect(
         Ok(Ok(s)) => s,
     };
     let _ = stream.set_nodelay(true);
+    crate::sockopt::server(&stream);
     match tokio::time::timeout(startup_timeout, startup(stream, addr, role, creds, upstream_gen)).await {
         Ok(r) => r,
         Err(_) => Err(ConnectError::Timeout),

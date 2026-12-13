@@ -62,6 +62,7 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
             continue;
         }
         let _ = stream.set_nodelay(true);
+        crate::sockopt::client(&stream);
         let Some(slot) = take_slot(&router) else {
             tokio::spawn(refuse(stream));
             continue;
@@ -88,6 +89,7 @@ pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
             _ = shutdown.changed() => return,
         };
         let _ = stream.set_nodelay(true);
+        crate::sockopt::client(&stream);
         let Some(slot) = take_slot(&router) else {
             continue;
         };
