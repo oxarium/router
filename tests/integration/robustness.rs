@@ -299,6 +299,28 @@ pub async fn reports_and_health(env: Arc<Env>) -> TestResult {
         .filter_map(|d| d["errors"].as_u64())
         .sum();
     ensure(errors >= 1, "the failed login was not counted")?;
+    // #42: transaction latency, queue wait and bytes to the client.
+    let mine: Vec<&serde_json::Value> = all
+        .iter()
+        .filter_map(|r| r["databases"].as_array())
+        .flatten()
+        .filter(|d| d["ref"] == db.db_ref.as_str())
+        .collect();
+    let count = |key: &str| mine.iter().filter_map(|d| d[key]["count"].as_u64()).sum::<u64>();
+    ensure(count("transactions") >= 1, format!("no transaction counted: {mine:?}"))?;
+    ensure(count("queue_wait") >= 1, format!("no queue wait counted: {mine:?}"))?;
+    let bytes: u64 = mine.iter().filter_map(|d| d["bytes_to_client"].as_u64()).sum();
+    ensure(bytes > 0, format!("no bytes to the client: {mine:?}"))?;
+    for t in mine.iter().map(|d| &d["transactions"]).filter(|t| t.is_object()) {
+        let f = |k: &str| t[k].as_f64().unwrap_or(-1.0);
+        ensure(
+            0.0 <= f("p50_ms")
+                && f("p50_ms") <= f("p99_ms")
+                && f("p99_ms") <= f("p999_ms")
+                && f("p999_ms") <= f("max_ms"),
+            format!("{t}"),
+        )?;
+    }
     ensure(
         env.cp.client_uris().iter().any(|u| u.starts_with("urn:oxarium:service:db-router:")),
         "service cert not used",

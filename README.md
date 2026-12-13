@@ -135,8 +135,9 @@ closes its server connections.
   * an upstream change ends the session-mode clients on the old upstream;
   * transaction-mode clients move over at their next transaction.
 
-  A report with client counts, errors and wake latencies goes to the control
-  plane every 10 s.
+  A report with client counts, errors, wake latencies, transaction latency
+  and queue wait (p50, p99, p99.9 and max) and bytes sent to clients goes to
+  the control plane every 10 s.
 
 ## Development
 

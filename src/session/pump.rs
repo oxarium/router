@@ -129,6 +129,10 @@ pub struct Pump<C> {
     client_flush_pending: bool,
     progress: bool,
     ctl: Arc<SessionCtl>,
+    /// Bytes written to the client since the pool's counter last took them.
+    pub written: u64,
+    /// When the attached server connection was taken (transaction latency).
+    pub attached_at: Option<std::time::Instant>,
 }
 
 impl<C: ClientIo> Pump<C> {
@@ -156,6 +160,8 @@ impl<C: ClientIo> Pump<C> {
             client_flush_pending: false,
             progress: false,
             ctl,
+            written: 0,
+            attached_at: None,
         }
     }
 
@@ -192,6 +198,7 @@ impl<C: ClientIo> Pump<C> {
                     Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ClientGone)),
                     Poll::Ready(Ok(n)) => {
                         self.cout.advance(n);
+                        self.written += n as u64;
                         self.client_flush_pending = true;
                         self.progress = true;
                     }

@@ -481,6 +481,7 @@ pub async fn serve<C: ClientIo>(router: Arc<Router>, io: C, peer: SocketAddr, en
     };
     let reason = run(&router, &s.pool, &s.role, &mut s.pump, &s.cancel.key, &s.ctl).await;
     Box::pin(cleanup(&router, &s.pool, &mut s.pump, &s.cancel.key, reason)).await;
+    s.pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut s.pump.written), Ordering::Relaxed);
     let label = s.login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
     tracing::debug!(db_ref = %s.pool.db_ref, login = label, ?reason, "client disconnected");
 }
@@ -675,9 +676,16 @@ async fn run<C: ClientIo>(
 ) -> Ended {
     loop {
         let event = std::future::poll_fn(|cx| pump.poll_run(cx)).await;
+        let asked = std::time::Instant::now();
+        if pump.written > 0 {
+            pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut pump.written), Ordering::Relaxed);
+        }
         match event {
             Ok(Event::NeedServer) => match Box::pin(pool.acquire(router, role)).await {
                 Ok(mut conn) => {
+                    let now = std::time::Instant::now();
+                    pool.stats.queue_wait.record(now.saturating_duration_since(asked));
+                    pump.attached_at = Some(now);
                     if let Some(sql) = params::sync_statement(&pump.cs.wanted, &conn.state.params) {
                         frontend::put_query(&mut conn.state.wbuf, &sql);
                         ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
@@ -702,6 +710,9 @@ async fn run<C: ClientIo>(
             },
             Ok(Event::Release) => {
                 let Some(conn) = pump.detach() else { continue };
+                if let Some(at) = pump.attached_at.take() {
+                    pool.stats.transactions.record(at.elapsed());
+                }
                 ctl.attached_gen.store(0, Ordering::Release);
                 let target = cancel.detach();
                 let quiet = match target {
