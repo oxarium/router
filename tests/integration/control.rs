@@ -222,10 +222,14 @@ pub async fn platform_role_trusted_only(env: Arc<Env>) -> TestResult {
     let platform_keys = Keys::derive(&platform_pw, 4096);
     env.pg.create_role("platform", &platform_keys, "").await?;
     let (mut db, _) = env.database(2);
-    db.roles.push(("platform".into(), platform_keys));
+    db.roles.push(("platform".into(), platform_keys.clone()));
     let (without, _) = env.database(1);
     env.cp.add(db.clone());
     env.cp.add(without.clone());
+    // pool_size 1, for the check that `platform` has connections of its own.
+    let (mut small, _) = env.database(1);
+    small.roles.push(("platform".into(), platform_keys));
+    env.cp.add(small.clone());
     let h = env.router(&[]).await?;
     let cp_cert = env.pki.control_plane();
     let trusted = |r: &str| format!(r#"{{"mode":"trusted","ref":"{r}","role":"platform"}}"#);
@@ -254,6 +258,31 @@ pub async fn platform_role_trusted_only(env: Arc<Env>) -> TestResult {
     let relay_role = format!(r#"{{"mode":"relay","ref":"{}","role":"platform"}}"#, db.db_ref);
     let tls = control_connect(&h, &env.pki, Some(&cp_cert), &relay_role).await.map_err(err("tls"))?;
     ensure(connect_raw(tls, "ignored", None).await.is_err(), "relay preamble with role platform accepted")?;
+
+    // Its own connections: with the tenant's only connection held, two
+    // `platform` sessions still get in; a third waits 2 s and is refused;
+    // a freed one is handed on.
+    let readonly = format!(r#"{{"mode":"trusted","ref":"{}","role":"readonly"}}"#, small.db_ref);
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &readonly).await.map_err(err("tls"))?;
+    let tenant = connect_raw(tls, "console", None).await.map_err(err("tenant session"))?;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let tls = control_connect(&h, &env.pki, Some(&cp_cert), &trusted(&small.db_ref)).await.map_err(err("tls"))?;
+        let c = connect_raw(tls, "ignored", None).await.map_err(err("platform beside a full pool"))?;
+        c.simple_query("SELECT 1").await.map_err(err("platform query"))?;
+        held.push(c);
+    }
+    let started = std::time::Instant::now();
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &trusted(&small.db_ref)).await.map_err(err("tls"))?;
+    let e = connect_raw(tls, "ignored", None).await.err().ok_or("a third platform connection was opened")?;
+    ensure(sqlstate(&e) == "53300", sqlstate(&e))?;
+    let waited = started.elapsed();
+    ensure(waited >= Duration::from_millis(1900), format!("refused after {waited:?}, want ~2 s"))?;
+    held.pop();
+    let tls = control_connect(&h, &env.pki, Some(&cp_cert), &trusted(&small.db_ref)).await.map_err(err("tls"))?;
+    let c = connect_raw(tls, "ignored", None).await.map_err(err("platform after one was freed"))?;
+    c.simple_query("SELECT 1").await.map_err(err("platform query"))?;
+    tenant.simple_query("SELECT 1").await.map_err(err("tenant query"))?;
     h.stop().await;
     Ok(())
 }
