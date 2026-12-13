@@ -68,9 +68,24 @@ closes its server connections.
   chain to the fleet CA and carry the SAN URI `urn:oxarium:control-plane`.
   A JSON preamble line (≤ 1 KiB) selects one of two modes:
   * `trusted`: the console, as role `readonly` or `migration`, in session
-    mode, with no client authentication;
+    mode, with no client authentication. `"role":"platform"` (Unified
+    Auth, iteration 5) is the auth runtime on a Workspace DB: the router
+    logs in upstream with the `platform` entry of the database's `roles` in
+    the routes snapshot (`28000` when there is none), in session mode like
+    the console;
   * `relay`: a CLI tunnel; the client still authenticates with SCRAM as an
     `s_…` login of that database.
+
+  `platform` is reachable this way only. It is never a login: the
+  snapshot parser refuses a database whose `logins` use the role or the
+  name, so the `pg` listener and relay mode answer `platform.<ref>` like
+  any unknown user (`28P01`), and a relay preamble with a role is refused.
+
+  **Compatibility.** A router older than this one refuses a snapshot
+  database whose `roles` carry `platform` (unknown role) and stops routing
+  that Workspace DB. Upgrade the routers before the control plane sends
+  the entry. A new router with an old control plane behaves as before:
+  there is no `platform` entry, and trusted `platform` is refused.
 
   Inside the TLS, `SSLRequest` and `GSSENCRequest` are also answered `N`,
   and the next packet must be a fresh startup.
