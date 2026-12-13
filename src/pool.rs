@@ -140,9 +140,10 @@ struct PoolState {
 }
 
 /// Most connections session-mode clients may hold: all but two, so
-/// transaction-mode traffic always has two (at least one for tiny pools).
+/// transaction-mode traffic always has two. Pools of one or two
+/// connections (tests, development) have nothing to spare and no cap.
 pub fn session_cap(pool_size: usize) -> usize {
-    if pool_size > 2 { pool_size - 2 } else { 1 }
+    if pool_size > 2 { pool_size - 2 } else { pool_size }
 }
 
 impl PoolState {
@@ -738,7 +739,8 @@ mod tests {
     fn session_clients_leave_two_connections_to_transactions() {
         assert_eq!(session_cap(5), 3, "free tier");
         assert_eq!(session_cap(15), 13, "paid tier");
-        assert_eq!(session_cap(2), 1);
+        assert_eq!(session_cap(3), 1);
+        assert_eq!(session_cap(2), 2, "too small to reserve anything");
         assert_eq!(session_cap(1), 1);
     }
 }
