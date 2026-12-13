@@ -591,7 +591,12 @@ async fn setup<C: ClientIo>(
             }
         }
         PoolMode::Session => {
-            let mut conn = match Box::pin(pool.acquire_session(&router, &role)).await {
+            let acquired = if &*role == routes::PLATFORM_ROLE {
+                Box::pin(pool.acquire_platform(&router, &role)).await
+            } else {
+                Box::pin(pool.acquire_session(&router, &role)).await
+            };
+            let mut conn = match acquired {
                 Ok(c) => c,
                 Err(e) => {
                     pool.stats.error();

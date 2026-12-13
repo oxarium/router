@@ -84,6 +84,9 @@ pub struct ServerConn {
     /// Held by a session-mode client (counted against the pool's session
     /// cap until released).
     pub session: bool,
+    /// Opened for the `platform` role outside the pool's size; closed on
+    /// release and its slot returned to [`crate::pool::DbPool`]'s platform cap.
+    pub platform: bool,
 }
 
 impl fmt::Debug for ServerConn {
@@ -299,6 +302,7 @@ async fn startup(
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),
                     session: false,
+                    platform: false,
                 });
             }
             _ => return Err(ConnectError::Protocol("unexpected message during startup")),

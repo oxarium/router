@@ -20,7 +20,7 @@ use std::task::Context;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::task::AtomicWaker;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::params::ParamMap;
 use crate::protocol::backend::ErrorFields;
@@ -31,6 +31,14 @@ use crate::wake::WakeOutcome;
 
 /// Idle connections unused for longer are checked before reuse.
 const LIVENESS_CHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// Connections the `platform` role (the auth runtime) may hold per database
+/// on this router, on top of `pool_size`, so sign-in traffic never takes the
+/// tenant's connections (auth.md).
+pub const PLATFORM_CONNS: usize = 2;
+
+/// How long a `platform` client waits for one of those connections.
+const PLATFORM_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a session was ended by the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +223,8 @@ pub struct DbPool {
     state: Mutex<PoolState>,
     welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
+    /// Free `platform` connections ([`PLATFORM_CONNS`]).
+    platform: Semaphore,
     pub stats: DbStats,
 }
 
@@ -245,6 +255,7 @@ impl DbPool {
             route: RwLock::new(route),
             welcome: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            platform: Semaphore::new(PLATFORM_CONNS),
             stats: DbStats::default(),
         }
     }
@@ -347,6 +358,7 @@ impl DbPool {
         let (idle, waiters) = {
             let mut st = self.lock();
             st.closed = true;
+            self.platform.close();
             st.total -= st.idle.len();
             (std::mem::take(&mut st.idle), std::mem::take(&mut st.waiters))
         };
@@ -451,8 +463,44 @@ impl DbPool {
         }
     }
 
+    /// Takes a session-mode connection for the `platform` role: one of
+    /// [`PLATFORM_CONNS`] of its own, not counted against `pool_size`, so the
+    /// tenant's pool is never touched. Waits up to [`PLATFORM_WAIT`] for a
+    /// free one ([`AcquireError::QueueTimeout`] after that).
+    pub async fn acquire_platform(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+        match tokio::time::timeout(PLATFORM_WAIT, self.platform.acquire()).await {
+            Ok(Ok(permit)) => permit.forget(),
+            Ok(Err(_)) => return Err(AcquireError::Gone),
+            Err(_) => return Err(AcquireError::QueueTimeout),
+        }
+        let opened = async {
+            self.wait_servable(router).await?;
+            if self.lock().closed {
+                return Err(AcquireError::Gone);
+            }
+            self.open(router, role).await
+        };
+        match opened.await {
+            Ok(mut conn) => {
+                conn.platform = true;
+                Ok(conn)
+            }
+            Err(e) => {
+                self.platform.add_permits(1);
+                Err(e)
+            }
+        }
+    }
+
     /// Returns a connection. `reusable`: its state is known to be clean.
     pub fn release(&self, mut conn: ServerConn, reusable: bool) {
+        if conn.platform {
+            // Session mode, held for the client's whole connection: closed
+            // rather than pooled, so no state carries over.
+            self.platform.add_permits(1);
+            tokio::spawn(conn.terminate());
+            return;
+        }
         conn.shrink();
         conn.last_used = Instant::now();
         let mut to_close = None;
