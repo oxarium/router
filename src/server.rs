@@ -63,6 +63,10 @@ pub struct ServerState {
     pub statements: ServerStatements,
     /// Write buffer (empty whenever the connection is idle in the pool).
     pub wbuf: BytesMut,
+    /// A client changed a session setting (`SET`/`RESET` outside the
+    /// tracked parameters' bookkeeping): the connection must be reset
+    /// before another client uses it.
+    pub session_dirty: bool,
 }
 
 /// An authenticated server connection.
@@ -77,6 +81,9 @@ pub struct ServerConn {
     pub last_used: Instant,
     /// Read buffer (empty whenever the connection is idle in the pool).
     pub rbuf: BytesMut,
+    /// Held by a session-mode client (counted against the pool's session
+    /// cap until released).
+    pub session: bool,
 }
 
 impl fmt::Debug for ServerConn {
@@ -164,6 +171,7 @@ pub async fn connect(
         Ok(Ok(s)) => s,
     };
     let _ = stream.set_nodelay(true);
+    crate::sockopt::server(&stream);
     match tokio::time::timeout(startup_timeout, startup(stream, addr, role, creds, upstream_gen)).await {
         Ok(r) => r,
         Err(_) => Err(ConnectError::Timeout),
@@ -282,9 +290,15 @@ async fn startup(
                     addr,
                     upstream_gen,
                     cancel: Arc::new(CancelTarget::new(addr, pid, secret)),
-                    state: ServerState { params, statements: ServerStatements::default(), wbuf: BytesMut::new() },
+                    state: ServerState {
+                        params,
+                        statements: ServerStatements::default(),
+                        wbuf: BytesMut::new(),
+                        session_dirty: false,
+                    },
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),
+                    session: false,
                 });
             }
             _ => return Err(ConnectError::Protocol("unexpected message during startup")),

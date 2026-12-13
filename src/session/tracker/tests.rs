@@ -343,6 +343,34 @@ fn close_statement_is_answered_locally_and_undone_on_error() {
 }
 
 #[test]
+fn session_set_marks_the_server_dirty() {
+    let mut h = Harness::new(true);
+    h.client(&query("select 1"));
+    h.server(&command("SELECT 1"));
+    h.server(&ready(b'I'));
+    assert!(!h.srv.session_dirty);
+    h.client(&query("set statement_timeout = 0"));
+    h.server(&command("SET"));
+    h.server(&ready(b'I'));
+    assert!(h.srv.session_dirty);
+    h.srv.session_dirty = false;
+    h.client(&query("reset work_mem"));
+    h.server(&command("RESET"));
+    h.server(&ready(b'I'));
+    assert!(h.srv.session_dirty);
+    h.client(&query("discard all"));
+    h.server(&command("DISCARD ALL"));
+    h.server(&ready(b'I'));
+    assert!(!h.srv.session_dirty);
+    // The router's own set_config (tracked parameters) is not a SET.
+    h.srv.wbuf.extend_from_slice(&query("SET search_path = x"));
+    h.t.push_internal(true);
+    h.server(&command("SET"));
+    h.server(&ready(b'I'));
+    assert!(!h.srv.session_dirty);
+}
+
+#[test]
 fn deallocate_all_clears_both_sides() {
     let mut h = Harness::new(true);
     h.client(&parse_msg("s", "select 1"));

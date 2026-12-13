@@ -502,6 +502,15 @@ impl Tracker {
                             cs.statements.clear();
                         }
                     }
+                    // A client's `SET`/`RESET` (or `SET LOCAL`, which has the
+                    // same tag) may leave a session setting behind: the
+                    // connection is reset before it serves another client.
+                    if !internal && (cmd == b"SET" || cmd == b"RESET") {
+                        srv.session_dirty = true;
+                    }
+                    if cmd == b"DISCARD ALL" {
+                        srv.session_dirty = false;
+                    }
                 }
                 match self.fifo.front() {
                     Some(Expect::Execute) => {
