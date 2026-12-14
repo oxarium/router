@@ -118,6 +118,9 @@ pub struct DbRoute {
     pub upstream: Option<Upstream>,
     pub pool_size: usize,
     pub max_clients: usize,
+    /// Session-mode connections of the `platform` role, outside `pool_size`
+    /// (`pool.platform`; [`DEFAULT_PLATFORM`] when the route leaves it out).
+    pub platform_size: usize,
     pub roles: HashMap<String, RoleCreds>,
     pub logins: HashMap<String, Arc<Login>>,
     /// Traffic-control rules (#37); `None`: no control.
@@ -132,6 +135,7 @@ impl std::fmt::Debug for DbRoute {
             .field("upstream", &self.upstream)
             .field("pool_size", &self.pool_size)
             .field("max_clients", &self.max_clients)
+            .field("platform_size", &self.platform_size)
             .field("roles", &self.roles.keys().collect::<Vec<_>>())
             .field("logins", &self.logins.keys().collect::<Vec<_>>())
             .field("traffic", &self.traffic)
@@ -195,10 +199,20 @@ struct RawUpstream {
     wake_url: Option<String>,
 }
 
+/// `platform` connections per database when a route has no `pool.platform`
+/// (a control plane from before it was sent; database.md).
+pub const DEFAULT_PLATFORM: u32 = 2;
+
 #[derive(Deserialize)]
 struct RawPool {
     size: u32,
     max_clients: u32,
+    #[serde(default = "default_platform")]
+    platform: u32,
+}
+
+fn default_platform() -> u32 {
+    DEFAULT_PLATFORM
 }
 
 #[derive(Deserialize)]
@@ -322,7 +336,13 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
             Some(Upstream { instance_id: u.instance_id, node_id: u.node_id, addr: SocketAddr::new(ip, u.port), wake })
         }
     };
-    if raw.pool.size == 0 || raw.pool.size > 1000 || raw.pool.max_clients == 0 || raw.pool.max_clients > 100_000 {
+    if raw.pool.size == 0
+        || raw.pool.size > 1000
+        || raw.pool.max_clients == 0
+        || raw.pool.max_clients > 100_000
+        || raw.pool.platform == 0
+        || raw.pool.platform > 100
+    {
         return Err(err("pool sizes out of range"));
     }
     let mut roles = HashMap::with_capacity(raw.roles.len());
@@ -385,6 +405,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         upstream,
         pool_size: raw.pool.size as usize,
         max_clients: raw.pool.max_clients as usize,
+        platform_size: raw.pool.platform as usize,
         roles,
         logins,
         traffic,
@@ -518,7 +539,7 @@ mod tests {
                 "status": "ready",
                 "upstream": { "instance_id": "i1", "node_id": "n1", "address": "10.96.7.12", "port": 5432,
                               "wake_url": "https://10.90.0.7:8491/node/v1/instances/i1/wake" },
-                "pool": { "size": 5, "max_clients": 200 },
+                "pool": { "size": 5, "max_clients": 200, "platform": 4 },
                 "roles": { "app": { "client_key": key_b64(1) }, "migration": { "client_key": key_b64(2) },
                            "readonly": { "client_key": key_b64(3) } },
                 "logins": [
@@ -555,6 +576,7 @@ mod tests {
         assert_eq!(wake.port, 8491);
         assert_eq!(wake.path, "/node/v1/instances/i1/wake");
         assert_eq!(db.pool_size, 5);
+        assert_eq!(db.platform_size, 4);
         assert_eq!(*db.roles["app"].client_key, [1u8; 32]);
         let app = &db.logins["app"];
         assert_eq!(app.mode, PoolMode::Transaction);
@@ -567,6 +589,21 @@ mod tests {
         let restoring = snap.databases.get("aaaaaaaaaaaaaa").unwrap();
         assert_eq!(restoring.status, DbStatus::Restoring);
         assert!(restoring.upstream.is_none());
+        assert_eq!(restoring.platform_size, DEFAULT_PLATFORM as usize, "an older control plane sends no platform share");
+    }
+
+    #[test]
+    fn a_platform_share_out_of_range_is_skipped() {
+        for platform in [0, 101] {
+            let route = serde_json::json!({
+                "generation": 1,
+                "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                    "pool": { "size": 5, "max_clients": 200, "platform": platform } }]
+            });
+            let (snap, skipped) = parse_snapshot(route.to_string().as_bytes()).unwrap();
+            assert!(snap.databases.is_empty(), "platform {platform}");
+            assert_eq!(skipped, vec!["k3x9p2m7q4r8tz".to_owned()]);
+        }
     }
 
     #[test]

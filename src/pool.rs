@@ -32,10 +32,47 @@ use crate::wake::WakeOutcome;
 /// Idle connections unused for longer are checked before reuse.
 const LIVENESS_CHECK_AFTER: Duration = Duration::from_secs(1);
 
-/// Connections the `platform` role (the auth runtime) may hold per database
-/// on this router, on top of `pool_size`, so sign-in traffic never takes the
-/// tenant's connections (auth.md).
-pub const PLATFORM_CONNS: usize = 2;
+/// The connections the `platform` role (sign-in and billing in a Workspace
+/// DB) may hold per database on this router, on top of `pool_size`, so that
+/// traffic never takes the tenant's connections (auth.md). Its size follows
+/// the route's `pool.platform`; a connection out when it shrinks is dropped
+/// on its return instead of coming back as a permit.
+struct PlatformShare {
+    permits: Semaphore,
+    /// (size, permits still to drop as they come back).
+    sizing: Mutex<(usize, usize)>,
+}
+
+impl PlatformShare {
+    fn new(size: usize) -> Self {
+        Self { permits: Semaphore::new(size), sizing: Mutex::new((size, 0)) }
+    }
+
+    fn resize(&self, new: usize) {
+        let mut sizing = self.sizing.lock().unwrap_or_else(|p| p.into_inner());
+        let (size, debt) = &mut *sizing;
+        if new > *size {
+            let grow = new - *size;
+            let cancelled = grow.min(*debt);
+            *debt -= cancelled;
+            self.permits.add_permits(grow - cancelled);
+        } else if new < *size {
+            let shrink = *size - new;
+            *debt += shrink - self.permits.forget_permits(shrink);
+        }
+        *size = new;
+    }
+
+    /// A connection taken from the share is done with.
+    fn give_back(&self) {
+        let mut sizing = self.sizing.lock().unwrap_or_else(|p| p.into_inner());
+        if sizing.1 > 0 {
+            sizing.1 -= 1;
+        } else {
+            self.permits.add_permits(1);
+        }
+    }
+}
 
 /// How long a `platform` client waits for one of those connections.
 const PLATFORM_WAIT: Duration = Duration::from_secs(2);
@@ -235,8 +272,8 @@ pub struct DbPool {
     state: Mutex<PoolState>,
     welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
-    /// Free `platform` connections ([`PLATFORM_CONNS`]).
-    platform: Semaphore,
+    /// Free `platform` connections ([`PlatformShare`]).
+    platform: PlatformShare,
     pub stats: DbStats,
 }
 
@@ -253,6 +290,7 @@ fn servable(status: DbStatus) -> bool {
 
 impl DbPool {
     fn new(route: Arc<DbRoute>) -> Self {
+        let platform = PlatformShare::new(route.platform_size);
         Self {
             db_ref: route.db_ref.as_str().into(),
             state: Mutex::new(PoolState {
@@ -267,7 +305,7 @@ impl DbPool {
             route: RwLock::new(route),
             welcome: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            platform: Semaphore::new(PLATFORM_CONNS),
+            platform,
             stats: DbStats::default(),
         }
     }
@@ -333,6 +371,7 @@ impl DbPool {
         let new_gen = {
             let mut st = self.lock();
             st.size = new.pool_size;
+            self.platform.resize(new.platform_size);
             if upstream_changed {
                 st.upstream_gen += 1;
                 closing = std::mem::take(&mut st.idle);
@@ -370,7 +409,7 @@ impl DbPool {
         let (idle, waiters) = {
             let mut st = self.lock();
             st.closed = true;
-            self.platform.close();
+            self.platform.permits.close();
             st.total -= st.idle.len();
             (std::mem::take(&mut st.idle), std::mem::take(&mut st.waiters))
         };
@@ -476,11 +515,11 @@ impl DbPool {
     }
 
     /// Takes a session-mode connection for the `platform` role: one of
-    /// [`PLATFORM_CONNS`] of its own, not counted against `pool_size`, so the
+    /// the route's `pool.platform` of its own, not counted against `pool_size`, so the
     /// tenant's pool is never touched. Waits up to [`PLATFORM_WAIT`] for a
     /// free one ([`AcquireError::QueueTimeout`] after that).
     pub async fn acquire_platform(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
-        match tokio::time::timeout(PLATFORM_WAIT, self.platform.acquire()).await {
+        match tokio::time::timeout(PLATFORM_WAIT, self.platform.permits.acquire()).await {
             Ok(Ok(permit)) => permit.forget(),
             Ok(Err(_)) => return Err(AcquireError::Gone),
             Err(_) => return Err(AcquireError::QueueTimeout),
@@ -498,7 +537,7 @@ impl DbPool {
                 Ok(conn)
             }
             Err(e) => {
-                self.platform.add_permits(1);
+                self.platform.give_back();
                 Err(e)
             }
         }
@@ -509,7 +548,7 @@ impl DbPool {
         if conn.platform {
             // Session mode, held for the client's whole connection: closed
             // rather than pooled, so no state carries over.
-            self.platform.add_permits(1);
+            self.platform.give_back();
             tokio::spawn(conn.terminate());
             return;
         }
@@ -793,7 +832,30 @@ impl Pools {
 
 #[cfg(test)]
 mod tests {
-    use super::session_cap;
+    use super::{PlatformShare, session_cap};
+
+    #[test]
+    fn the_platform_share_follows_the_route_even_with_connections_out() {
+        let share = PlatformShare::new(2);
+        let taken = [share.permits.try_acquire().unwrap(), share.permits.try_acquire().unwrap()];
+        taken.into_iter().for_each(|p| p.forget());
+        share.resize(4);
+        assert_eq!(share.permits.available_permits(), 2, "grown while both were out");
+        share.resize(1);
+        assert_eq!(share.permits.available_permits(), 0, "the two free ones are dropped at once");
+        share.give_back();
+        assert_eq!(share.permits.available_permits(), 0, "one more out than the new size: dropped on return");
+        share.give_back();
+        assert_eq!(share.permits.available_permits(), 1);
+        share.resize(3);
+        assert_eq!(share.permits.available_permits(), 3);
+        let out = share.permits.try_acquire().unwrap();
+        out.forget();
+        share.resize(1);
+        share.resize(2);
+        share.give_back();
+        assert_eq!(share.permits.available_permits(), 2, "a shrink then a grow cancel out");
+    }
 
     #[test]
     fn session_clients_leave_two_connections_to_transactions() {
