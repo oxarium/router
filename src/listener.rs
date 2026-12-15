@@ -70,10 +70,18 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
         let router = router.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            // A replacement accepts beside the old router before its first
+            // routes snapshot: hold the connection instead of failing it.
+            if !router.routes.has_snapshot() {
+                router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
+            }
             session::serve(router, stream, peer, Entry::Pg, BytesMut::new()).await;
         });
     }
 }
+
+/// Longest a connection waits for the router's first routes snapshot (fleet-protocol.md).
+const FIRST_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
     let mut shutdown = router.subscribe_shutdown();
@@ -96,6 +104,9 @@ pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
         let router = router.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            if !router.routes.has_snapshot() {
+                router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
+            }
             control_connection(router, stream, peer).await;
         });
     }

@@ -495,6 +495,24 @@ impl RouteStore {
         self.received.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Waits until the first snapshot is installed, at most `within`; whether
+    /// there is one.
+    pub async fn first_snapshot(&self, within: std::time::Duration) -> bool {
+        let mut changed = self.changed.subscribe();
+        if self.has_snapshot() {
+            return true;
+        }
+        let wait = async {
+            while !self.has_snapshot() {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(within, wait).await;
+        self.has_snapshot()
+    }
+
     /// Replaces the snapshot and wakes every waiter. Returns the previous one.
     pub fn replace(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         self.replace_then(snapshot, |_| {})
@@ -525,6 +543,18 @@ impl RouteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_snapshot_waits_for_the_first_install_or_gives_up() {
+        let store = std::sync::Arc::new(RouteStore::new());
+        assert!(!store.first_snapshot(std::time::Duration::from_millis(100)).await);
+        let later = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            later.replace(Snapshot::default());
+        });
+        assert!(store.first_snapshot(std::time::Duration::from_secs(10)).await);
+    }
 
     fn key_b64(b: u8) -> String {
         BASE64.encode(&[b; 32])
