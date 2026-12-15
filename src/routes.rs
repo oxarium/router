@@ -619,7 +619,10 @@ mod tests {
         let restoring = snap.databases.get("aaaaaaaaaaaaaa").unwrap();
         assert_eq!(restoring.status, DbStatus::Restoring);
         assert!(restoring.upstream.is_none());
-        assert_eq!(restoring.platform_size, DEFAULT_PLATFORM as usize, "an older control plane sends no platform share");
+        assert_eq!(
+            restoring.platform_size, DEFAULT_PLATFORM as usize,
+            "an older control plane sends no platform share"
+        );
     }
 
     #[test]
