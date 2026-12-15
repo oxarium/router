@@ -230,7 +230,7 @@ impl Config {
             routes_wait_s: parse(env, "OXARIUM_ROUTER_ROUTES_WAIT_S")?.unwrap_or(55),
             prepared_per_server: parse(env, "OXARIUM_ROUTER_PREPARED_PER_SERVER")?.unwrap_or(500),
             prepared_per_client: parse(env, "OXARIUM_ROUTER_PREPARED_PER_CLIENT")?.unwrap_or(5_000),
-            shutdown_grace: millis(env, "OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", 10_000)?,
+            shutdown_grace: millis(env, "OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", 6_000)?,
             worker_threads: parse(env, "OXARIUM_ROUTER_WORKER_THREADS")?,
             log_json,
             log_level,
