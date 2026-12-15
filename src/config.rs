@@ -223,7 +223,7 @@ impl Config {
             queue_timeout: millis(env, "OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", 10_000)?,
             server_idle_timeout: millis(env, "OXARIUM_ROUTER_SERVER_IDLE_TIMEOUT_MS", 60_000)?,
             upstream_connect_timeout: millis(env, "OXARIUM_ROUTER_UPSTREAM_CONNECT_TIMEOUT_MS", 2_000)?,
-            wake_retry_window: millis(env, "OXARIUM_ROUTER_WAKE_RETRY_MS", 15_000)?,
+            wake_retry_window: millis(env, "OXARIUM_ROUTER_WAKE_RETRY_MS", 30_000)?,
             hold_timeout: millis(env, "OXARIUM_ROUTER_HOLD_MS", 30_000)?,
             failed_hold_timeout: millis(env, "OXARIUM_ROUTER_FAILED_HOLD_MS", 5_000)?,
             report_interval: millis(env, "OXARIUM_ROUTER_REPORT_INTERVAL_MS", 10_000)?,
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(c.auth_timeout, Duration::from_secs(10));
         assert_eq!(c.queue_timeout, Duration::from_secs(10));
         assert_eq!(c.server_idle_timeout, Duration::from_secs(60));
-        assert_eq!(c.wake_retry_window, Duration::from_secs(15));
+        assert_eq!(c.wake_retry_window, Duration::from_secs(30));
         assert_eq!(c.hold_timeout, Duration::from_secs(30));
         assert_eq!(c.report_interval, Duration::from_secs(10));
         assert_eq!(c.max_message_bytes, 64 << 20);

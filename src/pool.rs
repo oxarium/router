@@ -752,10 +752,17 @@ impl DbPool {
                     match outcome {
                         WakeOutcome::Ready { addr, .. } => woke_addr = Some((up.instance_id.clone(), addr)),
                         WakeOutcome::NotWakeable => {
-                            if wait_change(&mut routes_rx, hold_deadline).await {
+                            // Stale routes (new ones are on their way), or an
+                            // agent that has just restarted and not yet taken
+                            // the instance back: wait for new routes, asking again.
+                            let pause = Duration::from_millis(250 * u64::from(attempts.clamp(1, 8)));
+                            if wait_change(&mut routes_rx, hold_deadline.min(tokio::time::Instant::now() + pause)).await
+                            {
                                 continue;
                             }
-                            return Err(AcquireError::Unavailable("database unavailable"));
+                            if tokio::time::Instant::now() >= hold_deadline {
+                                return Err(AcquireError::Unavailable("database unavailable"));
+                            }
                         }
                         WakeOutcome::Failed(_) => {
                             let pause = Duration::from_millis(100 * u64::from(attempts.clamp(1, 10)));

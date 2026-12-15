@@ -70,6 +70,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         wake::wake_and_coalescing,
         wake::wake_errors,
         wake::hold_during_restoring,
+        wake::wake_outlasts_agent_restart,
     ]
 }
 

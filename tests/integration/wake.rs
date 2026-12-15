@@ -179,3 +179,67 @@ pub async fn hold_during_restoring(env: Arc<Env>) -> TestResult {
     h.stop().await;
     Ok(())
 }
+
+/// A client that connects while the control plane and the node agent
+/// restart (demo.11): the router keeps asking the agent until it is back and
+/// has taken the instance back, instead of refusing after 15 s.
+pub async fn wake_outlasts_agent_restart(env: Arc<Env>) -> TestResult {
+    let dead: SocketAddr = "127.0.0.1:9".parse().map_err(err("addr"))?;
+    let real = env.pg_addr;
+    let asleep: WakeFn = Arc::new(move |_id| Box::pin(async move { WakeReply::Ready { addr: real, woke: true } }));
+    let agent = FakeAgent::start(&env.pki, "node-restart", asleep).await;
+    let agent_addr = agent.addr;
+    let (mut db, pw) = env.database(2);
+    db.status = "sleeping";
+    db.upstream = Some(UpstreamSpec {
+        instance_id: "inst-restart".into(),
+        node_id: agent.node_id.clone(),
+        addr: dead,
+        wake_url: Some(agent.wake_url("inst-restart")),
+    });
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    h.wait_generation(env.cp.generation()).await?;
+
+    // Both restart: no routes, and the agent's port refuses.
+    env.cp.set_down(true);
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let config = h.config(&user("app", &db), &pw["app"]);
+    let client = tokio::spawn(async move {
+        let t = Instant::now();
+        let c = crate::harness::connect_config(&config)
+            .await
+            .map_err(|e| format!("connect: {} {}", crate::harness::sqlstate(&e), crate::harness::db_message(&e)))?;
+        c.simple_query("SELECT 1").await.map_err(|e| format!("query: {e}"))?;
+        Ok::<_, String>(t.elapsed())
+    });
+
+    // Back after 16 s, longer than the old 15 s window; `404` until it has
+    // taken the instance back.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    let unknown = Arc::new(std::sync::Mutex::new(2u32));
+    let restarted: WakeFn = Arc::new(move |_id| {
+        let unknown = unknown.clone();
+        Box::pin(async move {
+            let fresh = {
+                let mut left = unknown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let fresh = *left > 0;
+                *left = left.saturating_sub(1);
+                fresh
+            };
+            if fresh {
+                WakeReply::Error(404, "instance_not_found")
+            } else {
+                WakeReply::Ready { addr: real, woke: true }
+            }
+        })
+    });
+    let agent = FakeAgent::start_on(&env.pki, "node-restart", agent_addr, restarted).await;
+    let waited = client.await.map_err(|e| e.to_string())??;
+    ensure(waited >= Duration::from_secs(16) && waited < Duration::from_secs(29), format!("served after {waited:?}"))?;
+    ensure(agent.calls() == 3, format!("{} wake calls after the restart", agent.calls()))?;
+    env.cp.set_down(false);
+    h.stop().await;
+    Ok(())
+}
