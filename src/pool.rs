@@ -20,7 +20,7 @@ use std::task::Context;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::task::AtomicWaker;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::params::ParamMap;
 use crate::protocol::backend::ErrorFields;
@@ -76,6 +76,10 @@ impl PlatformShare {
 
 /// How long a `platform` client waits for one of those connections.
 const PLATFORM_WAIT: Duration = Duration::from_secs(2);
+/// Longest a session-mode client waits for its share of the pool before the
+/// `53300` refusal: a slot frees up when another session client leaves, as
+/// during a router rollout (claude4-16, lead call 2026-12-15).
+const SESSION_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a session was ended by the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +278,8 @@ pub struct DbPool {
     sessions: Mutex<HashMap<u64, SessionEntry>>,
     /// Free `platform` connections ([`PlatformShare`]).
     platform: PlatformShare,
+    /// Woken when a session-mode client gives its slot back.
+    session_freed: Notify,
     pub stats: DbStats,
 }
 
@@ -306,6 +312,7 @@ impl DbPool {
             welcome: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             platform,
+            session_freed: Notify::new(),
             stats: DbStats::default(),
         }
     }
@@ -490,28 +497,53 @@ impl DbPool {
     }
 
     /// Takes a server connection for a session-mode client, which holds it
-    /// until it disconnects: refused at once with
-    /// [`AcquireError::SessionLimit`] when session clients already hold
-    /// [`session_cap`] connections.
+    /// until it disconnects. While session clients already hold
+    /// [`session_cap`] connections it waits up to [`SESSION_WAIT`] for one
+    /// to leave, then refuses with [`AcquireError::SessionLimit`].
     pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
-        {
-            let mut st = self.lock();
-            if st.session_held >= session_cap(st.size) {
-                return Err(AcquireError::SessionLimit);
-            }
-            st.session_held += 1;
-        }
+        self.take_session_slot(SESSION_WAIT).await?;
         match self.acquire(router, role).await {
             Ok(mut conn) => {
                 conn.session = true;
                 Ok(conn)
             }
             Err(e) => {
-                let mut st = self.lock();
-                st.session_held = st.session_held.saturating_sub(1);
+                self.give_back_session_slot();
                 Err(e)
             }
         }
+    }
+
+    /// Counts a session client against [`session_cap`], waiting up to
+    /// `within` for a slot. Re-checks every 100 ms as well, so a grown pool
+    /// (a new routes snapshot) is seen without a release.
+    async fn take_session_slot(&self, within: Duration) -> Result<(), AcquireError> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let freed = self.session_freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            {
+                let mut st = self.lock();
+                if st.session_held < session_cap(st.size) {
+                    st.session_held += 1;
+                    return Ok(());
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(AcquireError::SessionLimit);
+            }
+            let _ = tokio::time::timeout((deadline - now).min(Duration::from_millis(100)), freed).await;
+        }
+    }
+
+    fn give_back_session_slot(&self) {
+        {
+            let mut st = self.lock();
+            st.session_held = st.session_held.saturating_sub(1);
+        }
+        self.session_freed.notify_waiters();
     }
 
     /// Takes a session-mode connection for the `platform` role: one of
@@ -555,11 +587,12 @@ impl DbPool {
         conn.shrink();
         conn.last_used = Instant::now();
         let mut to_close = None;
+        let was_session = std::mem::take(&mut conn.session);
+        if was_session {
+            self.give_back_session_slot();
+        }
         {
             let mut st = self.lock();
-            if std::mem::take(&mut conn.session) {
-                st.session_held = st.session_held.saturating_sub(1);
-            }
             if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
                 st.total -= 1;
                 to_close = Some(conn);
@@ -832,7 +865,52 @@ impl Pools {
 
 #[cfg(test)]
 mod tests {
-    use super::{PlatformShare, session_cap};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{AcquireError, DbPool, PlatformShare, session_cap};
+    use crate::routes::{DbRoute, DbStatus};
+
+    fn pool(size: usize) -> Arc<DbPool> {
+        Arc::new(DbPool::new(Arc::new(DbRoute {
+            db_ref: "aaaaaaaaaaaaaa".to_owned(),
+            database_id: "db".to_owned(),
+            status: DbStatus::Ready,
+            upstream: None,
+            pool_size: size,
+            max_clients: 100,
+            platform_size: 0,
+            roles: HashMap::new(),
+            logins: HashMap::new(),
+            traffic: None,
+        })))
+    }
+
+    /// A session client past the cap waits for a slot instead of being refused at once
+    /// (the 53300s of a db-router rollout, claude4-16), and is refused once the wait runs out.
+    #[tokio::test]
+    async fn a_session_client_waits_for_a_slot_then_is_refused() {
+        let pool = pool(5);
+        for _ in 0..session_cap(5) {
+            pool.take_session_slot(Duration::ZERO).await.expect("under the cap");
+        }
+        let started = tokio::time::Instant::now();
+        let refused = pool.take_session_slot(Duration::from_millis(300)).await;
+        assert!(matches!(refused, Err(AcquireError::SessionLimit)), "full: refused after the wait");
+        assert!(started.elapsed() >= Duration::from_millis(300), "not at once");
+
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.take_session_slot(Duration::from_secs(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiting.is_finished(), "waits while the cap is full");
+        let freed = tokio::time::Instant::now();
+        pool.give_back_session_slot();
+        assert!(waiting.await.expect("join").is_ok(), "takes the freed slot");
+        assert!(freed.elapsed() < Duration::from_millis(100), "woken by the release, not the 100 ms re-check");
+    }
 
     #[test]
     fn the_platform_share_follows_the_route_even_with_connections_out() {
