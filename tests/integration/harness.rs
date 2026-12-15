@@ -125,7 +125,7 @@ impl Env {
         let listeners = oxarium_router::Listeners::bind(&config).await.map_err(|e| e.to_string())?;
         let pg = listeners.pg.local_addr().map_err(|e| e.to_string())?;
         let control = listeners.control.local_addr().map_err(|e| e.to_string())?;
-        let health = listeners.health.local_addr().map_err(|e| e.to_string())?;
+        let health = listeners.health_addr().map_err(|e| e.to_string())?;
         let router = oxarium_router::start(config, listeners);
         let handle = RouterHandle { router, pg, control, health, service };
         handle.wait_generation(self.cp.generation()).await?;
