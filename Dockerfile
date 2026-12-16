@@ -26,6 +26,7 @@ RUN cargo build --release --locked --package oxarium-router --bin oxarium-router
 
 FROM scratch
 COPY --from=builder /out/oxarium-router /oxarium-router
+COPY LICENSE THIRD-PARTY-NOTICES.md /
 USER 65532:65532
 ENV OXARIUM_ROUTER_LOG_FORMAT=json
 # 5432: `pg` listener (overlay). 7432: `control` listener (TLS 1.3, mTLS).
