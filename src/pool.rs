@@ -78,7 +78,7 @@ impl PlatformShare {
 const PLATFORM_WAIT: Duration = Duration::from_secs(2);
 /// Longest a session-mode client waits for its share of the pool before the
 /// `53300` refusal: a slot frees up when another session client leaves, as
-/// during a router rollout (claude4-16, lead call 2026-12-15).
+/// during a router rollout.
 const SESSION_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a session was ended by the router.
@@ -895,7 +895,7 @@ mod tests {
     }
 
     /// A session client past the cap waits for a slot instead of being refused at once
-    /// (the 53300s of a db-router rollout, claude4-16), and is refused once the wait runs out.
+    /// (the 53300s of a db-router rollout), and is refused once the wait runs out.
     #[tokio::test]
     async fn a_session_client_waits_for_a_slot_then_is_refused() {
         let pool = pool(5);
