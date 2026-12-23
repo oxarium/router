@@ -201,8 +201,10 @@ pub async fn routes_update_while_connected(env: Arc<Env>) -> TestResult {
         }
     });
     h.wait_generation(generation).await?;
-    a.simple_query("SELECT 1").await.map_err(err("existing client after the change"))?;
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // A new password without `previous` ends what the old one opened (a revocation).
+    let e = a.simple_query("SELECT 1").await.err().ok_or("the old password's client still connected")?;
+    ensure(sqlstate(&e) == "57P01" || a.is_closed(), sqlstate(&e))?;
     let e = x.simple_query("SELECT 1").await.err().ok_or("removed login still connected")?;
     ensure(sqlstate(&e) == "57P01" || x.is_closed(), sqlstate(&e))?;
     let e = h.connect(&user("app", &db), &pw["app"]).await.err().ok_or("old password accepted")?;
