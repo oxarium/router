@@ -109,7 +109,12 @@ mod tests {
         // Calm: the kernel's defaults.
         let default_lowat = socket2::SockRef::from(&c).tcp_notsent_lowat().unwrap();
         let free = connect_server(l.local_addr().unwrap(), false).await.unwrap();
-        assert_ne!(socket2::SockRef::from(&free).recv_buffer_size().unwrap(), 2 * SERVER_RECEIVE_BUFFER as usize);
+        let plain = tokio::net::TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&free).recv_buffer_size().unwrap(),
+            socket2::SockRef::from(&plain).recv_buffer_size().unwrap(),
+            "the kernel's own receive buffer"
+        );
         // Tight: what is asked for (the kernel doubles a receive buffer), and back.
         client_lowat(&c, true);
         assert_eq!(socket2::SockRef::from(&c).tcp_notsent_lowat().unwrap(), CLIENT_NOTSENT_LOWAT);

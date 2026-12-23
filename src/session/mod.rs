@@ -744,8 +744,8 @@ async fn run<C: ClientIo>(
         }
         match event {
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
-            Ok(Event::NeedServer) => match until_killed(ctl, Box::pin(pool.acquire(router, role))).await {
-                Err(reason) => return killed(pump, reason).await,
+            Ok(Event::NeedServer) => match Box::pin(until_killed(ctl, pool.acquire(router, role))).await {
+                Err(reason) => return Box::pin(killed(pump, reason)).await,
                 Ok(Ok(mut conn)) => {
                     let now = std::time::Instant::now();
                     pool.stats.queue_wait.record(now.saturating_duration_since(asked));
@@ -857,7 +857,7 @@ async fn run<C: ClientIo>(
                 fatal(&mut pump.client, &mut pump.cout, "08006", "server connection lost").await;
                 return Ended::Server;
             }
-            Ok(Event::Killed(reason)) => return killed(pump, reason).await,
+            Ok(Event::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
             Ok(Event::InternalFailed(e)) => {
                 fatal_fields(&mut pump.client, &mut pump.cout, &e).await;
                 return Ended::Error;
