@@ -416,7 +416,10 @@ pub async fn stalled(addr: SocketAddr, tenants: Vec<Arc<Tenant>>, end: Instant) 
         let (t, query) = (tenants[i % tenants.len()].clone(), query.clone());
         async move {
             let from = if i % 2 == 0 { ATTACKER } else { ATTACKER_B };
-            let mut s = session_from(from, addr, &t).await?;
+            // A small receive buffer of its own: what the attacker's kernel holds is on its own
+            // machine, not in this one's tcp_mem.
+            let mut s = pgraw::connect_small_from(from, addr, 16 << 10).await.map_err(|e| format!("connect: {e}"))?;
+            pgraw::login(&mut s, &t.user, &t.keys).await.map_err(|e| format!("login: {e}"))?;
             s.write_all(&query).await.map_err(|e| format!("write: {}", e.kind()))?;
             let mut buf = vec![0u8; 64 << 10];
             let mut read = 0usize;
