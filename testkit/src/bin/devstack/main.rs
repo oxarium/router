@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -110,6 +110,15 @@ fn kill_router() {
     if pid != 0 {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
     }
+}
+
+/// utime + stime of a process, in clock ticks.
+fn proc_ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let after = stat.rsplit_once(')').map(|(_, a)| a).unwrap_or("");
+    let f: Vec<&str> = after.split_whitespace().collect();
+    f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
 }
 
 fn free_port() -> SocketAddr {
@@ -269,12 +278,7 @@ impl Stack {
 
     /// utime + stime of the router, in clock ticks.
     fn cpu_ticks(&self) -> u64 {
-        let pid = self.router.id().unwrap_or(0);
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        let after = stat.rsplit_once(')').map(|(_, a)| a).unwrap_or("");
-        let f: Vec<&str> = after.split_whitespace().collect();
-        f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
-            + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        proc_ticks(self.router.id().unwrap_or(0))
     }
 
     /// The memory of the router's container (cgroup v2, systemd or cgroupfs driver).
@@ -445,6 +449,7 @@ struct BenchResult {
 
 /// Runs pgbench in the Postgres image on the host network; per-transaction
 /// latencies come from `--log`.
+#[allow(clippy::too_many_arguments)]
 async fn run_pgbench(
     out: &std::path::Path,
     label: &str,
@@ -452,6 +457,7 @@ async fn run_pgbench(
     extra: &[&str],
     seconds: u32,
     clients: u32,
+    jobs: u32,
     opts: &BenchOpts,
 ) -> BenchResult {
     let dir = out.join(label);
@@ -462,6 +468,7 @@ async fn run_pgbench(
     let user = format!("{}:{}", host_uid(), host_gid());
     let t = seconds.to_string();
     let c = clients.to_string();
+    let j = jobs.to_string();
     let mut a = vec!["run", "--rm", "--name", &name, "--network", "host", "--user", &user, "-v", &mount, "-w", "/out"];
     if let Some(cpus) = &opts.bench_cpus {
         a.extend(["--cpuset-cpus", cpus]);
@@ -479,7 +486,7 @@ async fn run_pgbench(
         "-c",
         &c,
         "-j",
-        &opts.jobs,
+        &j,
         "-l",
         "--log-prefix=/out/tx",
     ]);
@@ -487,7 +494,27 @@ async fn run_pgbench(
     a.push(conn);
     let pg_before = opts.pg_cpu_us().await;
     let started = Instant::now();
-    let output = docker::docker(&a).await.unwrap_or_else(|e| panic!("pgbench {label}: {e}"));
+    // A run with aborted clients still counts: its summary is read, the aborted clients count as
+    // failed, and the first distinct errors are shown.
+    let run = Command::new("docker")
+        .args(&a)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("pgbench {label}: docker: {e}"));
+    let output = String::from_utf8_lossy(&run.stdout).into_owned();
+    let errors = String::from_utf8_lossy(&run.stderr).into_owned();
+    let aborted = errors.lines().filter(|l| l.contains("aborted in command")).count() as u64;
+    if !run.status.success() {
+        let mut seen: Vec<&str> = Vec::new();
+        for l in errors.lines().filter(|l| l.contains("error:") && !l.contains("aborted in command")) {
+            if seen.len() < 3 && !seen.contains(&l) {
+                seen.push(l);
+            }
+        }
+        eprintln!("pgbench {label}: exit {}, {aborted} clients aborted: {}", run.status, seen.join(" | "));
+    }
+    std::fs::write(dir.join("pgbench.err"), &errors).unwrap();
     let wall_us = started.elapsed().as_micros().max(1) as f64;
     let pg_cores = opts.pg_cpu_us().await.saturating_sub(pg_before) as f64 / wall_us;
     let pgbench_cores = output
@@ -521,7 +548,7 @@ async fn run_pgbench(
         p50_ms: percentile(&lat, 0.50),
         p95_ms: percentile(&lat, 0.95),
         p99_ms: percentile(&lat, 0.99),
-        failed,
+        failed: failed + aborted,
         router_cpu_us: 0.0,
         pgbench_cores,
         pg_cores,
@@ -530,7 +557,11 @@ async fn run_pgbench(
 
 /// Where pgbench and Postgres run, and pgbench's threads.
 struct BenchOpts {
-    jobs: String,
+    /// `--jobs`: pgbench's threads, at most one per client. `-M prepared` with the default
+    /// script gets one per client always: pgbench prepares with `PQprepare`, which blocks its
+    /// thread while that thread's other clients hold server connections in their transactions,
+    /// and through a pool that waits until the pool's queue timeout.
+    jobs: u32,
     /// `--bench-cpus`: pgbench's CPUs (`docker run --cpuset-cpus`).
     bench_cpus: Option<String>,
     /// The Postgres container, for its CPU time.
@@ -560,7 +591,7 @@ fn host_gid() -> String {
 /// (TPC-B-like) script, `-M simple` and `-M prepared`, for each of `--clients` (a list), and new
 /// connections (`-C`, 10 clients). One run of each; the workflow alternates commits and takes
 /// medians. Every result is one `bench` line: target, script, mode, clients, tps, p50, p95, p99
-/// (ms), failed, router CPU per transaction (µs), CPUs busy with pgbench, CPUs busy with Postgres.
+/// (ms), failed (transactions, and clients that aborted), router CPU per transaction (µs), CPUs busy with pgbench, CPUs busy with Postgres.
 /// `--direct 0` leaves the direct runs out; `--pg-cpus`, `--bench-cpus` and `--jobs` place them.
 async fn pgbench(args: &Args) {
     let seconds = args.get("seconds", 10u32);
@@ -582,11 +613,8 @@ async fn pgbench(args: &Args) {
     if let Some(cpus) = args.string("pg-cpus") {
         docker::docker(&["update", "--cpuset-cpus", &cpus, &stack.pg.name]).await.unwrap();
     }
-    let opts = BenchOpts {
-        jobs: args.get("jobs", 4u32).to_string(),
-        bench_cpus: args.string("bench-cpus"),
-        pg: stack.pg.name.clone(),
-    };
+    let opts =
+        BenchOpts { jobs: args.get("jobs", 4u32), bench_cpus: args.string("bench-cpus"), pg: stack.pg.name.clone() };
     let (mut db, pw) = stack.database(args.get("pool-size", 5));
     // The router's caps are under test here, not a database's number of clients.
     db.max_clients = most + 100;
@@ -621,41 +649,192 @@ async fn pgbench(args: &Args) {
         .await
         .unwrap();
     println!(
-        "pgbench, {seconds} s per run, -j {}, scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
+        "pgbench, {seconds} s per run, -j {} (one per client for tpcb -M prepared), scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
         opts.jobs,
         db.pool_size,
         args.string("pg-cpus").unwrap_or_else(|| "all".into()),
         opts.bench_cpus.as_deref().unwrap_or("all")
     );
+    let list = |name: &str, all: &str| -> Vec<String> {
+        args.string(name).unwrap_or_else(|| all.into()).split(',').map(|s| s.trim().to_owned()).collect()
+    };
+    let scripts = list("scripts", "select,tpcb");
+    let modes = list("modes", "simple,prepared");
     let mut runs: Vec<(&str, Vec<&str>, u32)> = Vec::new();
     for &c in &clients {
         for (script, flags) in [("select", vec!["-S"]), ("tpcb", vec![])] {
             for mode in ["simple", "prepared"] {
-                let mut extra = flags.clone();
-                extra.extend(["-M", mode]);
-                runs.push((script, extra, c));
+                if scripts.iter().any(|s| s == script) && modes.iter().any(|m| m == mode) {
+                    let mut extra = flags.clone();
+                    extra.extend(["-M", mode]);
+                    runs.push((script, extra, c));
+                }
             }
         }
     }
-    runs.push(("connect", vec!["-S", "-C", "-M", "simple"], 10));
+    if args.get("connect", 1u32) == 1 {
+        runs.push(("connect", vec!["-S", "-C", "-M", "simple"], 10));
+    }
+    // `--pgbouncer PATH`: PgBouncer as a third target, transaction mode, the same pool size.
+    let bouncer = match args.string("pgbouncer") {
+        Some(bin) => Some(Bouncer::start(&bin, &out, &stack, db.pool_size, most + 100).await),
+        None => None,
+    };
+    let profile = args.string("profile").map(PathBuf::from);
     for (script, extra, c) in &runs {
         let mode = extra.iter().skip_while(|a| **a != "-M").nth(1).copied().unwrap_or("simple");
         let label = format!("{script}-{mode}-{c}");
+        let jobs = if *script == "tpcb" && mode == "prepared" { *c } else { opts.jobs.min(*c) };
         if with_direct {
-            let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, &opts).await;
+            let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, jobs, &opts).await;
             print_bench("direct", script, mode, *c, &d);
         }
+        if let Some(b) = &bouncer {
+            let ticks = proc_ticks(b.pid);
+            let mut r = run_pgbench(&out, &format!("pgbouncer-{label}"), &b.url, extra, seconds, *c, jobs, &opts).await;
+            let transactions = r.tps * f64::from(seconds);
+            if transactions > 0.0 {
+                r.router_cpu_us = (proc_ticks(b.pid) - ticks) as f64 * 10_000.0 / transactions;
+            }
+            print_bench("pgbouncer", script, mode, *c, &r);
+        }
         let ticks = stack.cpu_ticks();
-        let mut rt = run_pgbench(&out, &format!("router-{label}"), &routed, extra, seconds, *c, &opts).await;
+        let perf = profile.as_ref().map(|dir| {
+            let pid = stack.router.id().unwrap_or(0).to_string();
+            let data = dir.join("perf.data").display().to_string();
+            let secs = seconds.saturating_sub(2).max(1).to_string();
+            Command::new("perf")
+                .args(["record", "-g", "-F", "999", "-p", &pid, "-o", &data, "--", "sleep", &secs])
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("perf")
+        });
+        let mut rt = run_pgbench(&out, &format!("router-{label}"), &routed, extra, seconds, *c, jobs, &opts).await;
         // Router CPU (user + system, 10 ms ticks) per transaction.
         let transactions = rt.tps * f64::from(seconds);
         if transactions > 0.0 {
             rt.router_cpu_us = (stack.cpu_ticks() - ticks) as f64 * 10_000.0 / transactions;
         }
         print_bench("router", script, mode, *c, &rt);
+        if let (Some(mut perf), Some(dir)) = (perf, &profile) {
+            let _ = perf.wait().await;
+            strace_run(&out, dir, &stack, &routed, extra, seconds, *c, jobs, &opts, &label).await;
+        }
+    }
+    if let Some(mut b) = bouncer {
+        let _ = b.child.kill().await;
     }
     println!("router RSS after the runs: {} KiB", stack.rss_kb());
     stack.stop().await;
+}
+
+/// System calls of the router per transaction: `strace -c -f` attached for 3 s in the middle of
+/// a second run, against the transactions pgbench logged in that window.
+#[allow(clippy::too_many_arguments)]
+async fn strace_run(
+    out: &std::path::Path,
+    dir: &std::path::Path,
+    stack: &Stack,
+    routed: &str,
+    extra: &[&str],
+    seconds: u32,
+    clients: u32,
+    jobs: u32,
+    opts: &BenchOpts,
+    label: &str,
+) {
+    let pid = stack.router.id().unwrap_or(0).to_string();
+    let file = dir.join("strace.txt");
+    let file_arg = file.display().to_string();
+    let trace = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let from = std::time::SystemTime::now();
+        let _ = Command::new("timeout")
+            .args(["-s", "INT", "3", "strace", "-c", "-f", "-p", &pid, "-o", &file_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        (from, std::time::SystemTime::now())
+    };
+    let strace_label = format!("strace-{label}");
+    let ((from, to), _) =
+        tokio::join!(trace, run_pgbench(out, &strace_label, routed, extra, seconds, clients, jobs, opts));
+    let epoch = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let (from, to) = (epoch(from), epoch(to));
+    // pgbench -l: client, transaction, latency µs, script, epoch s, µs.
+    let mut transactions = 0u64;
+    for entry in std::fs::read_dir(out.join(&strace_label)).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("tx") {
+            for line in std::fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let at = f.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
+                    + f.get(5).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1e6;
+                if at >= from && at <= to {
+                    transactions += 1;
+                }
+            }
+        }
+    }
+    let table = std::fs::read_to_string(&file).unwrap_or_default();
+    let calls = |l: &str| -> Option<(String, u64)> {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 5 || f[0].parse::<f64>().is_err() {
+            return None;
+        }
+        Some((f.last()?.to_string(), f[3].parse().ok()?))
+    };
+    let rows: Vec<(String, u64)> = table.lines().filter_map(calls).collect();
+    let total = rows.iter().find(|(n, _)| n == "total").map_or(0, |r| r.1);
+    let per = |n: u64| if transactions > 0 { n as f64 / transactions as f64 } else { 0.0 };
+    println!(
+        "strace router {label}: {total} system calls for {transactions} transactions in {:.1} s, {:.2} per transaction",
+        to - from,
+        per(total)
+    );
+    for (name, n) in rows.iter().filter(|(n, _)| n != "total").take(12) {
+        println!("strace   {name:<20} {:>8.3} per transaction", per(*n));
+    }
+}
+
+/// PgBouncer as a target beside the router: transaction mode, the router's pool size, prepared
+/// statements kept for up to 200 per connection, as the `postgres` user to `main`.
+struct Bouncer {
+    child: Child,
+    pid: u32,
+    url: String,
+}
+
+impl Bouncer {
+    async fn start(bin: &str, out: &std::path::Path, stack: &Stack, pool: u32, clients: u32) -> Self {
+        let dir = out.join("pgbouncer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = free_port().port();
+        let pw = &stack.pg.superuser_password;
+        std::fs::write(dir.join("userlist.txt"), format!("\"postgres\" \"{pw}\"\n")).unwrap();
+        let ini = format!(
+            "[databases]\nmain = host={} port={} dbname=main\n\n[pgbouncer]\nlisten_addr = 127.0.0.1\n\
+             listen_port = {port}\nunix_socket_dir =\nauth_type = scram-sha-256\nauth_file = {}\n\
+             pool_mode = transaction\ndefault_pool_size = {pool}\nmax_client_conn = {clients}\n\
+             max_db_connections = {pool}\nmax_prepared_statements = 200\nlogfile = {}\n",
+            stack.pg_bridge.ip(),
+            stack.pg_bridge.port(),
+            dir.join("userlist.txt").display(),
+            dir.join("pgbouncer.log").display()
+        );
+        let path = dir.join("pgbouncer.ini");
+        std::fs::write(&path, ini).unwrap();
+        let child = Command::new(bin).arg(&path).stdout(Stdio::null()).kill_on_drop(true).spawn().expect("pgbouncer");
+        let pid = child.id().unwrap_or(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            assert!(Instant::now() < deadline, "pgbouncer did not listen");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("pgbouncer {bin} on port {port}, pool {pool}");
+        Self { child, pid, url: format!("postgresql://postgres:{pw}@127.0.0.1:{port}/main") }
+    }
 }
 
 fn print_bench(target: &str, script: &str, mode: &str, clients: u32, r: &BenchResult) {

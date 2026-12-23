@@ -1,5 +1,5 @@
 # Benchmarks of two commits on the same runner, the release binary of each built as shipped
-# (Dockerfile): pgbench -S through the router (simple, prepared, extended) and 5 000 idle
+# (Dockerfile): pgbench through the router, directly and through PgBouncer, and 5 000 idle
 # clients, base and head alternately. Push to bench/<topic>; BASE is the commit to compare with.
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
 name: bench
@@ -24,7 +24,7 @@ env:
 jobs:
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -52,6 +52,24 @@ jobs:
           platforms: linux/amd64
           outputs: type=local,dest=out/base
           cache-from: type=gha,scope=oxarium-router
+      - name: Router binary of the head, with line tables (perf only)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out/perf
+          build-args: |
+            CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+            CARGO_PROFILE_RELEASE_STRIP=false
+          cache-from: type=gha,scope=oxarium-router
+      - name: PgBouncer, perf and strace
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q pgbouncer strace "linux-tools-$(uname -r)" linux-tools-common >/dev/null
+          sudo systemctl stop pgbouncer || true
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
+          /usr/sbin/pgbouncer --version
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -67,10 +85,11 @@ jobs:
           for round in 1 2 3; do
             for side in base head; do
               direct=0
-              [ "$side" = base ] && direct=1
+              bouncer=()
+              if [ "$side" = base ]; then direct=1; bouncer=(--pgbouncer /usr/sbin/pgbouncer); fi
               echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
               target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
-                --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" \
+                --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" "${bouncer[@]}" \
                 | sed "s/^bench router /bench $side /; s/^bench direct /bench direct /" | tee -a bench.txt
               target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
             done
@@ -88,11 +107,32 @@ jobs:
                 | sed "s/^bench router /bench pool-$size /" | grep '^bench' | grep -v ' connect ' | tee -a bench.txt
             done
           done
+      - name: Where the router's CPU goes (the head, 60 clients, select-only, prepared)
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          mkdir -p bench/profile
+          target/release/devstack pgbench --router-bin out/perf/oxarium-router --out bench/out/profile \
+            --seconds 10 --clients 60 --scripts select --modes prepared --connect 0 --direct 0 --pool-size 15 \
+            --profile bench/profile | tee -a profile.txt
+          perf report -i bench/profile/perf.data --stdio --no-children -g none --sort symbol --percent-limit 0.2 2>/dev/null \
+            | grep -v '^#' | grep -v '^$' | head -60 | tee -a profile.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: profile
+          path: |
+            bench/profile
+            profile.txt
+            bench.txt
+          retention-days: 14
       - name: Medians
         if: success() || failure()
         run: |
+          set +e -o pipefail
           python3 - <<'PY' | tee medians.txt
-          import collections, statistics
+          import collections, statistics, sys
           runs = collections.defaultdict(list)
           for line in open("bench.txt"):
               f = line.split()
@@ -104,5 +144,11 @@ jobs:
               m = [statistics.median(c) for c in cols]
               print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f} {m[6]:>7.2f} {m[7]:>5.2f}  {len(cols[0])}")
           print("pgbench, pg: CPUs busy during the run (pgbench and the router share CPUs 2-3 in the pool runs)")
+          bad = [k for k, v in runs.items() if any(r[4] > 0 for r in v)]
+          for k in bad:
+              print("FAILED:", " ".join(k))
+          sys.exit(1 if bad else 0)
           PY
-          { echo '```'; cat medians.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=$?
+          { echo '```'; cat medians.txt; echo; [ -f profile.txt ] && cat profile.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status

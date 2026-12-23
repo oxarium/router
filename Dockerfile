@@ -20,6 +20,10 @@ COPY --from=planner /build/recipe.json recipe.json
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
 RUN cargo chef cook --release --locked --recipe-path recipe.json --package oxarium-router
 COPY . .
+# A profiling build only (perf): line tables for the router's own code, symbols kept. The
+# defaults are the release profile's; dependencies above are built without them either way.
+ARG CARGO_PROFILE_RELEASE_DEBUG=false
+ARG CARGO_PROFILE_RELEASE_STRIP=true
 RUN cargo build --release --locked --package oxarium-router --bin oxarium-router \
  && mkdir -p /out \
  && cp target/release/oxarium-router /out/oxarium-router
