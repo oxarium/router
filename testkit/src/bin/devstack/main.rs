@@ -7,7 +7,11 @@
 //! devstack pgbench --router-bin PATH [--seconds 20] [--clients 10] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
+//! devstack attack  --router-bin PATH --memory-mb 128 [--scenario all] [--seconds 30]
 //! ```
+//!
+//! With `--memory-mb` the router runs in a container with that memory limit (no swap), as the
+//! agent runs it; the binary must then be static (the release build).
 //!
 //! Everything it creates is named `oxarium-router-test-*` and removed on exit.
 
@@ -61,6 +65,8 @@ struct Stack {
     cp: FakeCp,
     roles: Vec<(String, Keys)>,
     router: Child,
+    /// The router's container (`--memory-mb`), else a child process.
+    container: Option<String>,
     router_pg: SocketAddr,
     router_health: SocketAddr,
     router_control: SocketAddr,
@@ -128,27 +134,50 @@ impl Stack {
         pki.write_identity(&dir.join("identity"), &pki.service("devstack-router"));
         // Free ports are picked before the router binds them, so another
         // process may take one in between: retry with new ports.
+        let memory_mb: Option<u64> = args.string("memory-mb").and_then(|m| m.parse().ok());
+        let container = memory_mb.map(|_| format!("{}{}-router", docker::NAME_PREFIX, std::process::id()));
         let mut attempt = 0;
         let (router, router_pg, router_control, router_health) = loop {
             attempt += 1;
             let (router_pg, router_control, router_health) = (free_port(), free_port(), free_port());
-            let mut router = Command::new(&router_bin)
-                .arg("serve")
-                .env_clear()
-                .env("OXARIUM_NODE_ID", "node-1")
-                .env("OXARIUM_INSTANCE_ID", "devstack-router")
-                .env("OXARIUM_CONTROL_PLANE_URL", cp.url())
-                .env("OXARIUM_IDENTITY_DIR", dir.join("identity"))
-                .env("OXARIUM_ROUTER_PG_LISTEN", router_pg.to_string())
-                .env("OXARIUM_ROUTER_CONTROL_LISTEN", router_control.to_string())
-                .env("OXARIUM_ROUTER_HEALTH_LISTEN", router_health.to_string())
-                .env("OXARIUM_ROUTER_LOG", args.string("router-log").unwrap_or_else(|| "warn".into()))
-                .env("OXARIUM_ROUTER_LOG_FORMAT", "text")
-                .envs(args.string("router-threads").map(|t| ("OXARIUM_ROUTER_WORKER_THREADS", t)))
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
+            let mut env: Vec<(String, String)> = vec![
+                ("OXARIUM_NODE_ID".into(), "node-1".into()),
+                ("OXARIUM_INSTANCE_ID".into(), "devstack-router".into()),
+                ("OXARIUM_CONTROL_PLANE_URL".into(), cp.url()),
+                ("OXARIUM_IDENTITY_DIR".into(), dir.join("identity").display().to_string()),
+                ("OXARIUM_ROUTER_PG_LISTEN".into(), router_pg.to_string()),
+                ("OXARIUM_ROUTER_CONTROL_LISTEN".into(), router_control.to_string()),
+                ("OXARIUM_ROUTER_HEALTH_LISTEN".into(), router_health.to_string()),
+                ("OXARIUM_ROUTER_LOG".into(), args.string("router-log").unwrap_or_else(|| "warn".into())),
+                ("OXARIUM_ROUTER_LOG_FORMAT".into(), "text".into()),
+            ];
+            env.extend(args.string("router-threads").map(|t| ("OXARIUM_ROUTER_WORKER_THREADS".into(), t)));
+            // As the control plane tells it (router_spec): the limit it must stay under.
+            env.extend(memory_mb.map(|m| ("OXARIUM_ROUTER_MEMORY_BYTES".into(), (m << 20).to_string())));
+            let mut command = match (&container, memory_mb) {
+                (Some(name), Some(mb)) => {
+                    let _ = docker::docker(&["rm", "-f", name]).await;
+                    let bin = std::fs::canonicalize(&router_bin).unwrap().display().to_string();
+                    let d = dir.display().to_string();
+                    let mut c = Command::new("docker");
+                    c.args(["run", "--rm", "--name", name, "--network", "host", "--label", "oxarium-router-test=1"])
+                        .args(["--memory", &format!("{mb}m"), "--memory-swap", &format!("{mb}m")])
+                        .args(["--ulimit", "nofile=65536:65536", "--user", &format!("{}:{}", host_uid(), host_gid())])
+                        .args(["-v", &format!("{bin}:/oxarium-router:ro"), "-v", &format!("{d}:{d}:ro")])
+                        .args(["--entrypoint", "/oxarium-router"]);
+                    for (k, v) in &env {
+                        c.args(["-e", &format!("{k}={v}")]);
+                    }
+                    c.args([PG_IMAGE, "serve"]);
+                    c
+                }
+                _ => {
+                    let mut c = Command::new(&router_bin);
+                    c.arg("serve").env_clear().envs(env);
+                    c
+                }
+            };
+            let mut router = command.stdin(Stdio::null()).kill_on_drop(true).spawn().unwrap();
             ROUTER_PID.store(router.id().unwrap_or(0), Ordering::SeqCst);
             if wait_health(&mut router, router_health).await {
                 break (router, router_pg, router_control, router_health);
@@ -158,7 +187,7 @@ impl Stack {
             assert!(attempt < 5, "router did not become healthy");
             eprintln!("router did not start (attempt {attempt}); retrying with other ports");
         };
-        Self { pg, pg_bridge, pki, cp, roles, router, router_pg, router_health, router_control, dir }
+        Self { pg, pg_bridge, pki, cp, roles, router, container, router_pg, router_health, router_control, dir }
     }
 
     async fn health(&self) -> Option<serde_json::Value> {
@@ -217,6 +246,9 @@ impl Stack {
     }
 
     fn rss_kb(&self) -> u64 {
+        if self.container.is_some() {
+            return self.memory().map_or(0, |m| m.current >> 10);
+        }
         let pid = self.router.id().unwrap_or(0);
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
         status
@@ -236,13 +268,48 @@ impl Stack {
             + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
     }
 
+    /// The memory of the router's container (cgroup v2, systemd or cgroupfs driver).
+    fn memory(&self) -> Option<Memory> {
+        let name = self.container.as_ref()?;
+        let out = std::process::Command::new("docker").args(["inspect", "-f", "{{.Id}}", name]).output().ok()?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let dirs = [format!("/sys/fs/cgroup/system.slice/docker-{id}.scope"), format!("/sys/fs/cgroup/docker/{id}")];
+        let dir = dirs.iter().find(|d| std::path::Path::new(d).join("memory.current").exists())?;
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap_or_default();
+        let number = |f: &str| read(f).trim().parse::<u64>().unwrap_or(0);
+        let oom_kills = read("memory.events")
+            .lines()
+            .find_map(|l| l.strip_prefix("oom_kill "))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        Some(Memory { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+    }
+
+    /// Whether the router process (or its container) still runs.
+    fn alive(&mut self) -> bool {
+        matches!(self.router.try_wait(), Ok(None))
+    }
+
     async fn stop(mut self) {
         ROUTER_PID.store(0, Ordering::SeqCst);
+        if let Some(name) = &self.container {
+            let _ = docker::docker(&["rm", "-f", name]).await;
+        }
         let _ = self.router.kill().await;
         let _ = std::fs::remove_dir_all(&self.dir);
         self.pg.remove().await;
     }
 }
+
+/// A container's memory, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Memory {
+    current: u64,
+    peak: u64,
+    oom_kills: u64,
+}
+
+mod attack;
 
 #[tokio::main]
 async fn main() {
@@ -269,6 +336,12 @@ async fn main() {
         "pgbench" => pgbench(&args).await,
         "idle" => idle(&args).await,
         "wake" => wake(&args).await,
+        "attack" => {
+            if !attack::run(&args).await {
+                docker::remove_leftovers_sync(&prefix);
+                std::process::exit(1);
+            }
+        }
         other => eprintln!("unknown command {other}"),
     }
     docker::remove_leftovers_sync(&prefix);

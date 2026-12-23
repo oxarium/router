@@ -6,6 +6,7 @@ pub mod docker;
 pub mod fakeagent;
 pub mod fakecp;
 pub mod httpsrv;
+pub mod pgraw;
 pub mod pki;
 pub mod routes;
 
