@@ -5,7 +5,8 @@
 //! - `cost`: what one connection costs, authenticated and idle, and before it authenticates;
 //! - `bind`: 16 sessions of one tenant send 64 MiB `Bind`s at once;
 //! - `announce`: messages announced (8 and 64 MiB `Parse`, 64 MiB `Bind`) and sent a byte at a time;
-//! - `unauth`: 20 000 connections of one address that never authenticate.
+//! - `unauth`: 20 000 connections of one address that never authenticate;
+//! - and what is held while a server or a client does not read ([`held`]).
 //!
 //! The attacker connects from 127.0.0.1 (`cost`: 127.0.1.x), the normal client from 127.0.0.2.
 //! The test process needs about 25 000 file descriptors (`ulimit -n 65536`).
@@ -22,6 +23,8 @@ use tokio_postgres::NoTls;
 
 use super::{Args, Memory, Stack};
 
+mod held;
+
 const ATTACKER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 /// A normal client's connect, login and queries take at most this long.
@@ -33,7 +36,19 @@ const MIB: f64 = 1_048_576.0;
 
 /// Runs the scenarios of `--scenario` (comma separated, default all); false if one failed.
 pub async fn run(args: &Args) -> bool {
-    let all = ["cost", "bind", "announce", "unauth"];
+    let all = [
+        "cost",
+        "bind",
+        "announce",
+        "unauth",
+        "syncs",
+        "behind",
+        "parse-behind",
+        "bind-prepared",
+        "definitions",
+        "unread",
+        "search-path",
+    ];
     let scenarios: Vec<String> = match args.string("scenario").as_deref() {
         None | Some("all") => all.iter().map(|s| (*s).to_owned()).collect(),
         Some(list) => list.split(',').map(str::to_owned).collect(),
@@ -44,17 +59,30 @@ pub async fn run(args: &Args) -> bool {
     for name in scenarios {
         let mut stack = Stack::start(args, &["-c", "max_connections=200"]).await;
         let (victim, victim_pw) = stack.database(5);
-        let (mut target, _) = stack.database(5);
-        // The attacker's database lets many clients in: the caps under test are the router's.
-        target.max_clients = 5_000;
+        // The attackers' databases let many clients in: the caps under test are the router's.
+        let targets: Vec<DbSpec> = (0..4)
+            .map(|_| {
+                let (mut t, _) = stack.database(5);
+                t.max_clients = 5_000;
+                t
+            })
+            .collect();
+        let target = targets[0].clone();
         let g = stack.cp.update(|all| {
             all.push(victim.clone());
-            all.push(target.clone());
+            all.extend(targets.iter().cloned());
         });
         stack.wait_generation(g).await;
         let addr = stack.router_pg;
         let user = format!("app.{}", target.db_ref);
         let keys = target.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).expect("app login");
+        let tenants: Vec<Arc<held::Tenant>> = targets
+            .iter()
+            .map(|t| {
+                let keys = t.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).expect("app login");
+                Arc::new(held::Tenant { user: format!("app.{}", t.db_ref), keys })
+            })
+            .collect();
         // The cgroup goes with a container that dies: its peak is sampled meanwhile.
         let sampler = stack.cgroup().map(|dir| {
             tokio::spawn(async move {
@@ -73,6 +101,13 @@ pub async fn run(args: &Args) -> bool {
             "bind" => bind(addr, &user, &keys, started + seconds).await,
             "announce" => announce(addr, &user, &keys, started + seconds).await,
             "unauth" => unauth(addr, &user, started + seconds).await,
+            "syncs" => held::syncs(addr, tenants[0].clone(), started + seconds).await,
+            "behind" => held::behind(addr, tenants[0].clone(), started + seconds).await,
+            "parse-behind" => held::parse_behind(addr, tenants[0].clone(), started + seconds).await,
+            "bind-prepared" => held::bind_prepared(addr, tenants[0].clone(), started + seconds).await,
+            "definitions" => held::definitions(addr, tenants[0].clone(), tenants[1].clone(), started + seconds).await,
+            "unread" => held::unread(addr, tenants.clone(), started + seconds).await,
+            "search-path" => held::search_path(addr, tenants[0].clone(), started + seconds).await,
             other => {
                 eprintln!("unknown scenario {other}");
                 passed = false;
