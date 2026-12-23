@@ -30,13 +30,23 @@ pub struct Config {
     /// nftables rules are the primary filter).
     pub pg_allow: Vec<Cidr>,
 
-    /// All client connections, authenticated or not.
+    /// The memory limit the router must stay under (`OXARIUM_ROUTER_MEMORY_BYTES`, from the
+    /// workload's `resources.memory_bytes`); the caps below follow from it.
+    pub memory_bytes: usize,
+    /// All client connections, authenticated or not: half of the limit at [`CONNECTION_COST`].
     pub max_client_connections: usize,
-    /// Largest frontend message after authentication.
+    /// Connections of one client address (IPv6: its /64): a quarter of all.
+    pub max_connections_per_source: usize,
+    /// Largest frontend message after authentication (streamed messages; held ones: below).
     pub max_message_bytes: usize,
-    /// Memory budget for messages that must be held whole (large `Parse` or
-    /// `Bind` in transaction mode), shared by all clients.
+    /// Messages held whole, both ways (`Parse`, server messages that are not rows), shared by
+    /// all clients: a quarter of the limit (crate::budget).
     pub buffer_budget_bytes: usize,
+    /// Largest message held whole: [`MAX_HELD_MESSAGE`], or less where a client address's share
+    /// of the budget is smaller. Over it: `54000`.
+    pub max_held_message: usize,
+    /// Caps set by hand above what the limit allows, lowered (logged at start).
+    pub warnings: Vec<String>,
     pub auth_timeout: Duration,
     pub queue_timeout: Duration,
     pub server_idle_timeout: Duration,
@@ -52,6 +62,30 @@ pub struct Config {
     pub worker_threads: Option<usize>,
     pub log_json: bool,
     pub log_level: tracing::Level,
+}
+
+/// What one client connection costs the router, kernel socket buffers included (they are
+/// charged to its container), measured with `devstack attack --scenario cost` on the release
+/// binary at 128 MiB: 19.2 KiB authenticated and idle (its share of the pool's server
+/// connections included), 9.9 KiB waiting for authentication. Rounded up.
+pub const CONNECTION_COST: usize = 20 << 10;
+/// All client connections at most, whatever the limit.
+pub const MAX_CONNECTIONS: usize = 20_000;
+/// Largest message held whole (a `Parse`); larger ones are refused with `54000`.
+pub const MAX_HELD_MESSAGE: usize = 8 << 20;
+/// The limit when the control plane names none (`ROUTER_MEMORY_MB`'s default).
+pub const DEFAULT_MEMORY: usize = 256 << 20;
+
+/// Derives the caps from the memory limit; a cap set by hand above what it allows is lowered.
+fn bounded(name: &str, set: Option<usize>, allowed: usize, warnings: &mut Vec<String>) -> usize {
+    match set {
+        Some(v) if v > allowed => {
+            warnings.push(format!("{name}={v} is more than the memory limit allows: {allowed}"));
+            allowed
+        }
+        Some(v) => v,
+        None => allowed,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +158,12 @@ impl Env for ProcessEnv {
 }
 
 impl<const N: usize> Env for [(&str, &str); N] {
+    fn var(&self, name: &str) -> Option<String> {
+        self.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+}
+
+impl Env for Vec<(&str, &str)> {
     fn var(&self, name: &str) -> Option<String> {
         self.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
     }
@@ -207,6 +247,23 @@ impl Config {
             other => return Err(ConfigError(format!("OXARIUM_ROUTER_LOG_FORMAT: unknown format `{other}`"))),
         };
 
+        let memory_bytes: usize = parse(env, "OXARIUM_ROUTER_MEMORY_BYTES")?.unwrap_or(DEFAULT_MEMORY);
+        if memory_bytes < 32 << 20 {
+            return Err(ConfigError("OXARIUM_ROUTER_MEMORY_BYTES must be at least 32 MiB".to_owned()));
+        }
+        let mut warnings = Vec::new();
+        let max_client_connections = bounded(
+            "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS",
+            parse(env, "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS")?,
+            (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS),
+            &mut warnings,
+        );
+        let buffer_budget_bytes = bounded(
+            "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES",
+            parse(env, "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES")?,
+            memory_bytes / 4,
+            &mut warnings,
+        );
         let config = Self {
             node_id: env.var("OXARIUM_NODE_ID").unwrap_or_default(),
             instance_id: env.var("OXARIUM_INSTANCE_ID").unwrap_or_default(),
@@ -216,9 +273,13 @@ impl Config {
             control_listen,
             health_listen,
             pg_allow,
-            max_client_connections: parse(env, "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS")?.unwrap_or(20_000),
+            memory_bytes,
+            max_client_connections,
+            max_connections_per_source: (max_client_connections / 4).max(1),
             max_message_bytes: parse(env, "OXARIUM_ROUTER_MAX_MESSAGE_BYTES")?.unwrap_or(64 << 20),
-            buffer_budget_bytes: parse(env, "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES")?.unwrap_or(256 << 20),
+            buffer_budget_bytes,
+            max_held_message: MAX_HELD_MESSAGE.min(buffer_budget_bytes / 4),
+            warnings,
             auth_timeout: millis(env, "OXARIUM_ROUTER_AUTH_TIMEOUT_MS", 10_000)?,
             queue_timeout: millis(env, "OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", 10_000)?,
             server_idle_timeout: millis(env, "OXARIUM_ROUTER_SERVER_IDLE_TIMEOUT_MS", 60_000)?,
@@ -253,10 +314,8 @@ impl Config {
         if self.max_message_bytes < 64 * 1024 || self.max_message_bytes > (1 << 30) {
             return Err(ConfigError("OXARIUM_ROUTER_MAX_MESSAGE_BYTES must be between 64 KiB and 1 GiB".to_owned()));
         }
-        if self.buffer_budget_bytes < self.max_message_bytes {
-            return Err(ConfigError(
-                "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES must be at least OXARIUM_ROUTER_MAX_MESSAGE_BYTES".to_owned(),
-            ));
+        if self.buffer_budget_bytes < 256 << 10 {
+            return Err(ConfigError("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES must be at least 256 KiB".to_owned()));
         }
         if self.routes_wait_s > 60 {
             return Err(ConfigError("OXARIUM_ROUTER_ROUTES_WAIT_S must be at most 60".to_owned()));
@@ -290,6 +349,13 @@ mod tests {
         assert_eq!(c.hold_timeout, Duration::from_secs(30));
         assert_eq!(c.report_interval, Duration::from_secs(10));
         assert_eq!(c.max_message_bytes, 64 << 20);
+        // 256 MiB: a quarter for held messages, 8 MiB the largest.
+        assert_eq!(c.memory_bytes, 256 << 20);
+        assert_eq!(c.buffer_budget_bytes, 64 << 20);
+        assert_eq!(c.max_held_message, 8 << 20);
+        assert_eq!(c.max_client_connections, (128 << 20) / CONNECTION_COST);
+        assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
+        assert!(c.warnings.is_empty());
         assert_eq!(c.identity_dir, PathBuf::from("/run/oxarium/identity"));
     }
 
@@ -328,6 +394,38 @@ mod tests {
             ("OXARIUM_ROUTER_MAX_MESSAGE_BYTES", "10"),
         ];
         assert!(Config::from_env(&bad).is_err());
+    }
+
+    #[test]
+    fn the_caps_follow_the_memory_limit() {
+        // The first of a name counts: what a test sets comes first.
+        let env = |extra: &[(&'static str, &'static str)]| {
+            let mut e = extra.to_vec();
+            e.extend_from_slice(&[
+                ("OXARIUM_CONTROL_PLANE_URL", "https://127.0.0.1:1"),
+                ("OXARIUM_ROUTER_PG_LISTEN", "127.0.0.1:6432"),
+                ("OXARIUM_ROUTER_CONTROL_LISTEN", "127.0.0.1:7432"),
+                ("OXARIUM_ROUTER_MEMORY_BYTES", "134217728"),
+            ]);
+            e
+        };
+        let c = Config::from_env(&env(&[])).unwrap();
+        assert_eq!(c.buffer_budget_bytes, 32 << 20);
+        assert_eq!(c.max_held_message, 8 << 20, "a quarter of the budget per address");
+        assert_eq!(c.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
+        // Set by hand: lower stays, higher is lowered with a warning.
+        let c = Config::from_env(&env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "100")])).unwrap();
+        assert_eq!((c.max_client_connections, c.max_connections_per_source), (100, 25));
+        let c = Config::from_env(&env(&[
+            ("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "20000"),
+            ("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES", "268435456"),
+        ]))
+        .unwrap();
+        assert_eq!(c.buffer_budget_bytes, 32 << 20);
+        assert_eq!(c.warnings.len(), 1 + usize::from(c.max_client_connections < 20_000));
+        let small = Config::from_env(&env(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432")])).unwrap();
+        assert_eq!(small.max_held_message, 2 << 20);
+        assert!(Config::from_env(&env(&[("OXARIUM_ROUTER_MEMORY_BYTES", "1048576")])).is_err());
     }
 
     #[test]

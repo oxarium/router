@@ -66,30 +66,55 @@ pub fn server_name(id: &StmtId) -> [u8; NAME_PREFIX.len() + 2 * ID_LEN] {
 #[derive(Debug, Default)]
 pub struct ClientStatements {
     map: HashMap<Box<[u8]>, Arc<StmtDef>>,
+    /// What the definitions take, counted in the router's budget (crate::budget).
+    bytes: usize,
+}
+
+/// What a definition under `name` takes: its texts and a little for the map and the `Arc`.
+fn cost(name: &[u8], def: &StmtDef) -> usize {
+    name.len() + def.query.len() + def.param_types.len() + 96
 }
 
 impl ClientStatements {
+    /// The bytes the definitions take.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn put(&mut self, name: &[u8], def: Arc<StmtDef>) -> Option<Arc<StmtDef>> {
+        self.bytes += cost(name, &def);
+        let previous = self.map.insert(name.into(), def);
+        if let Some(p) = &previous {
+            self.bytes -= cost(name, p);
+        }
+        previous
+    }
+
     pub fn get(&self, name: &[u8]) -> Option<&Arc<StmtDef>> {
         self.map.get(name)
     }
 
     /// Inserts or replaces; returns the previous definition.
     pub fn insert(&mut self, name: &[u8], def: Arc<StmtDef>) -> Option<Arc<StmtDef>> {
-        self.map.insert(name.into(), def)
+        self.put(name, def)
     }
 
     pub fn remove(&mut self, name: &[u8]) -> Option<Arc<StmtDef>> {
-        self.map.remove(name)
+        let previous = self.map.remove(name);
+        if let Some(p) = &previous {
+            self.bytes -= cost(name, p);
+        }
+        previous
     }
 
     /// Puts back what an undone `insert`/`remove` changed.
     pub fn restore(&mut self, name: &[u8], previous: Option<Arc<StmtDef>>) {
         match previous {
             Some(def) => {
-                self.map.insert(name.into(), def);
+                self.put(name, def);
             }
             None => {
-                self.map.remove(name);
+                self.remove(name);
             }
         }
     }
@@ -104,6 +129,7 @@ impl ClientStatements {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.bytes = 0;
     }
 }
 
@@ -175,6 +201,25 @@ mod tests {
         assert_ne!(a.id, StmtDef::new(b"select 1", b"\0\0", b"other").id);
         // Length prefixes keep field boundaries unambiguous.
         assert_ne!(StmtDef::new(b"ab", b"c", b"").id, StmtDef::new(b"a", b"bc", b"").id);
+    }
+
+    #[test]
+    fn a_clients_statements_are_counted_in_bytes() {
+        let mut c = ClientStatements::default();
+        let big = Arc::new(StmtDef::new(&[b'x'; 1000], b"\0\0", b""));
+        let small = Arc::new(StmtDef::new(b"select 1", b"\0\0", b""));
+        c.insert(b"a", big.clone());
+        assert_eq!(c.bytes(), 1 + 1000 + 2 + 96);
+        let previous = c.insert(b"a", small.clone());
+        assert_eq!(c.bytes(), 1 + 8 + 2 + 96);
+        c.restore(b"a", previous);
+        assert_eq!(c.bytes(), 1 + 1000 + 2 + 96);
+        c.insert(b"b", small);
+        c.remove(b"a");
+        c.restore(b"c", None);
+        assert_eq!(c.bytes(), 1 + 8 + 2 + 96);
+        c.clear();
+        assert_eq!(c.bytes(), 0);
     }
 
     #[test]

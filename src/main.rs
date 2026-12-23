@@ -70,8 +70,14 @@ fn serve() -> ExitCode {
             pg = %config.pg_listen,
             control = %config.control_listen,
             health = %config.health_listen,
+            memory_bytes = config.memory_bytes,
+            max_client_connections = config.max_client_connections,
+            buffer_budget_bytes = config.buffer_budget_bytes,
             "oxarium-router starting"
         );
+        for w in &config.warnings {
+            tracing::warn!("{w}");
+        }
         let router = oxarium_router::start(config, listeners);
         wait_for_signal().await;
         tracing::info!("shutting down");

@@ -23,6 +23,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::budget::Source;
 use crate::params::{self, ParamMap};
 use crate::pool::{AcquireError, DbPool, SessionCtl};
 use crate::prepared::ClientStatements;
@@ -30,7 +31,7 @@ use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
 use crate::protocol::startup::{self, Startup, StartupPacket};
 use crate::protocol::{self as proto, MAX_AUTH_MESSAGE_LEN};
-use crate::router::{BUDGET_UNIT, Router};
+use crate::router::Router;
 use crate::routes::{self, DbRoute, Login, PoolMode};
 use crate::scram;
 use crate::server::ServerConn;
@@ -495,7 +496,7 @@ pub async fn serve<C: ClientIo>(router: Arc<Router>, io: C, peer: SocketAddr, en
     let Some(mut s) = Box::pin(setup(&router, io, peer, entry, cin)).await else {
         return;
     };
-    let reason = run(&router, &s.pool, &s.role, &mut s.pump, &s.cancel.key, &s.ctl).await;
+    let reason = run(&router, &s.pool, &s.role, &mut s.pump, &s.cancel.key, &s.ctl, s.source).await;
     Box::pin(cleanup(&router, &s.pool, &mut s.pump, &s.cancel.key, reason)).await;
     s.pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut s.pump.written), Ordering::Relaxed);
     let label = s.login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
@@ -513,6 +514,8 @@ struct Session<C> {
     _registered: Registered,
     _slot: ClientSlot,
     pool: Arc<DbPool>,
+    /// The client's address as the budget counts it (`None`: the control plane's console).
+    source: Option<Source>,
 }
 
 async fn setup<C: ClientIo>(
@@ -523,6 +526,7 @@ async fn setup<C: ClientIo>(
     mut cin: BytesMut,
 ) -> Option<Session<C>> {
     let router = router.clone();
+    let source = matches!(entry, Entry::Pg).then(|| Source::of(peer.ip()));
     let mut out = BytesMut::new();
     let logged =
         // Large, short-lived futures are boxed so that the session future,
@@ -672,12 +676,13 @@ async fn setup<C: ClientIo>(
     backend::put_backend_key(&mut out, cancel.key.pid, cancel.key.secret);
     backend::put_ready(&mut out, b'I');
 
-    let mut pump = Pump::new(io, cin, cs, mode, router.config.max_message_bytes, ctl.clone());
+    let mut pump =
+        Pump::new(io, cin, cs, mode, router.config.max_message_bytes, router.config.max_held_message, ctl.clone());
     pump.cout = out;
     if let Some(conn) = attached {
         pump.attach(conn);
     }
-    Some(Session { pump, cancel, ctl, role, login, _registered: registered, _slot: slot, pool })
+    Some(Session { pump, cancel, ctl, role, login, _registered: registered, _slot: slot, pool, source })
 }
 
 /// Why the data path ended.
@@ -696,6 +701,7 @@ async fn run<C: ClientIo>(
     pump: &mut Pump<C>,
     cancel: &crate::cancel::ClientCancel,
     ctl: &SessionCtl,
+    source: Option<Source>,
 ) -> Ended {
     loop {
         let event = std::future::poll_fn(|cx| pump.poll_run(cx)).await;
@@ -749,11 +755,48 @@ async fn run<C: ClientIo>(
                 pool.release(conn, clean);
             }
             Ok(Event::NeedBudget(bytes)) => {
-                let permits = bytes.div_ceil(BUDGET_UNIT).min(u32::MAX as usize) as u32;
-                match Box::pin(router.budget.clone().acquire_many_owned(permits)).await {
-                    Ok(p) => pump.budget = Some(p),
-                    Err(_) => return Ended::Error,
+                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                    Some(share) => pump.hold(share, bytes),
+                    None => {
+                        out_of_budget(pool, bytes);
+                        fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_BUDGET).await;
+                        return Ended::Error;
+                    }
                 }
+            }
+            Ok(Event::NeedServerBudget(bytes)) => {
+                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                    Some(share) => pump.server_budget = Some(share),
+                    None => {
+                        out_of_budget(pool, bytes);
+                        fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_BUDGET).await;
+                        return Ended::Error;
+                    }
+                }
+            }
+            Ok(Event::NeedStatementBudget(chunks)) => {
+                for _ in 0..chunks {
+                    match Box::pin(router.budget.take(
+                        pump::STATEMENT_CHUNK,
+                        source,
+                        &pool.db_ref,
+                        router.config.queue_timeout,
+                    ))
+                    .await
+                    {
+                        Some(share) => pump.statements_budget.push(share),
+                        None => {
+                            out_of_budget(pool, chunks * pump::STATEMENT_CHUNK);
+                            let message = "out of memory for prepared statements, close some (DEALLOCATE)";
+                            fatal(&mut pump.client, &mut pump.cout, "53200", message).await;
+                            return Ended::Error;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Stalled) => {
+                fatal(&mut pump.client, &mut pump.cout, "08P01", "a large message did not arrive in time").await;
+                return Ended::Error;
             }
             Ok(Event::ClientGone) => return Ended::Client,
             Ok(Event::ServerGone) => {
@@ -774,6 +817,14 @@ async fn run<C: ClientIo>(
                 fatal(&mut pump.client, &mut pump.cout, "08P01", e.0).await;
                 return Ended::Error;
             }
+            Err(PumpError::TooLarge) => {
+                let message = format!(
+                    "message too large: the router holds at most {} MiB of a Parse",
+                    router.config.max_held_message >> 20
+                );
+                fatal(&mut pump.client, &mut pump.cout, "54000", &message).await;
+                return Ended::Error;
+            }
             Err(PumpError::TooManyStatements) => {
                 fatal(&mut pump.client, &mut pump.cout, "54000", "too many prepared statements").await;
                 return Ended::Error;
@@ -786,6 +837,13 @@ async fn run<C: ClientIo>(
             }
         }
     }
+}
+
+const OUT_OF_BUDGET: &str = "out of memory for large messages, retry shortly";
+
+fn out_of_budget(pool: &DbPool, bytes: usize) {
+    pool.stats.error();
+    tracing::warn!(db_ref = %pool.db_ref, bytes, "no budget for a large message within the queue timeout");
 }
 
 /// Traffic control at the start of a transaction (#37, database.md

@@ -129,6 +129,14 @@ impl Default for Tracker {
     }
 }
 
+/// The head of a `Bind` whose body goes on with `rest` bytes that the caller streams.
+fn put_bind_head(out: &mut BytesMut, portal: &[u8], statement: &[u8], rest: usize) {
+    out.put_u8(frontend::BIND);
+    out.put_u32((4 + portal.len() + 1 + statement.len() + 1 + rest) as u32);
+    put_cstr(out, portal);
+    put_cstr(out, statement);
+}
+
 fn desync() -> TrackError {
     TrackError::Server("unexpected message from the server")
 }
@@ -301,6 +309,40 @@ impl Tracker {
             }
             _ => return Err(TrackError::Client(ProtocolError("unexpected frontend message type"))),
         }
+        Ok(())
+    }
+
+    /// Whether the server ignores everything up to the next `Sync` (an error in the batch):
+    /// messages then pass untouched.
+    pub fn skipping(&self) -> bool {
+        self.skip_until_sync
+    }
+
+    /// A `Bind` too large to hold (fleet-protocol.md "The routers bound themselves"): its head,
+    /// the portal and statement names in `names` (the body up to them), is rewritten as
+    /// [`Self::on_client`] does and written with the new length; the caller streams the rest
+    /// of the body (`body_len - names.len()` bytes) untouched.
+    pub fn on_client_bind_head(
+        &mut self,
+        names: &[u8],
+        body_len: usize,
+        cs: &mut ClientState,
+        srv: &mut ServerState,
+    ) -> Result<(), TrackError> {
+        let head = parse_bind_head(names)?;
+        self.in_extended = true;
+        let def =
+            if cs.rewrite && !head.statement.is_empty() { cs.statements.get(head.statement).cloned() } else { None };
+        let rest = body_len - head.rest_at;
+        match def {
+            Some(def) => {
+                self.ensure_prepared(&def, srv, cs.max_server_statements);
+                let name = def.server_name();
+                put_bind_head(&mut srv.wbuf, head.portal, &name, rest);
+            }
+            None => put_bind_head(&mut srv.wbuf, head.portal, head.statement, rest),
+        }
+        self.fifo.push_back(Expect::Bind);
         Ok(())
     }
 

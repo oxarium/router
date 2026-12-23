@@ -1,12 +1,14 @@
 //! The shared router state and its background tasks.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use crate::budget::{Budget, Source};
 use crate::cancel::CancelRegistry;
 use crate::config::Config;
 use crate::identity::IdentityStore;
@@ -15,9 +17,6 @@ use crate::routes::{RouteStore, Snapshot};
 use crate::scram::KEY_LEN;
 use crate::wake::Waker;
 
-/// Unit of the message buffer budget (permits are KiB).
-pub const BUDGET_UNIT: usize = 1024;
-
 pub struct Router {
     pub config: Config,
     pub routes: RouteStore,
@@ -25,10 +24,12 @@ pub struct Router {
     pub waker: Arc<Waker>,
     pub cancels: Arc<CancelRegistry>,
     pub pools: Pools,
-    /// Memory budget for messages held whole, in KiB permits.
-    pub budget: Arc<Semaphore>,
+    /// Memory for messages held whole (crate::budget).
+    pub budget: Arc<Budget>,
     /// Client connections (authenticated or not).
     pub connections: AtomicUsize,
+    /// Client connections by address (crate::budget::Source), those that have one.
+    pub connections_by_source: Mutex<HashMap<Source, usize>>,
     next_session: AtomicU64,
     /// Per-process secret for fake-verifier salts (used unless the routes
     /// carry a shared one).
@@ -42,7 +43,6 @@ impl Router {
         let identity = Arc::new(IdentityStore::new(config.identity_dir.clone()));
         let mut secret = Zeroizing::new([0u8; KEY_LEN]);
         crate::rand::fill(secret.as_mut());
-        let permits = (config.buffer_budget_bytes / BUDGET_UNIT).max(1);
         let (shutdown, _) = watch::channel(false);
         let (stopped, _) = watch::channel(false);
         Arc::new(Self {
@@ -51,8 +51,9 @@ impl Router {
             identity,
             cancels: Arc::new(CancelRegistry::default()),
             pools: Pools::default(),
-            budget: Arc::new(Semaphore::new(permits)),
+            budget: Budget::new(config.buffer_budget_bytes),
             connections: AtomicUsize::new(0),
+            connections_by_source: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
             local_mock_secret: secret,
             shutdown,

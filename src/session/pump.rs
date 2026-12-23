@@ -11,14 +11,16 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
 use super::tracker::{ClientState, TrackError, Tracker};
+use crate::budget::Share;
 use crate::pool::{KillReason, SessionCtl};
 use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_target};
@@ -44,15 +46,27 @@ impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {}
 
 const CLIENT_READ_CHUNK: usize = 8 * 1024;
 const SERVER_READ_CHUNK: usize = 32 * 1024;
-/// Stop reading a side while this much is queued for the other.
-const HIGH_WATER: usize = 256 * 1024;
+/// Stop reading a side while this much is queued for the other. What an attached session can
+/// hold for a slow reader, per direction (the kernel's socket buffers do the rest).
+const HIGH_WATER: usize = 64 * 1024;
 /// Larger messages of pass-through types stream instead of being held.
 pub const STREAM_THRESHOLD: usize = 64 * 1024;
+/// Statement definitions take budget in pieces of this size.
+pub const STATEMENT_CHUNK: usize = 16 << 10;
+/// The portal and statement names of a `Bind` are found within this much of its body.
+const MAX_BIND_NAMES: usize = 64 * 1024;
+
+/// The length of a `Bind`'s two names (with their NULs) at the start of `body`, once both
+/// have arrived.
+fn bind_names_len(body: &[u8]) -> Option<usize> {
+    let first = body.iter().position(|&b| b == 0)?;
+    let second = body[first + 1..].iter().position(|&b| b == 0)?;
+    Some(first + 1 + second + 1)
+}
+
 /// Frontend messages that are always small (`Describe`, `Close`, `Execute`,
 /// `Sync`, `Flush`, `Terminate`, `CopyDone`, `CopyFail`).
 const SMALL_MESSAGE: usize = 64 * 1024;
-/// Largest server message the router holds whole.
-const MAX_HELD_SERVER_MESSAGE: usize = 16 << 20;
 /// Largest server message at all (Postgres' own limit is 1 GiB).
 const MAX_SERVER_MESSAGE: usize = 1 << 30;
 
@@ -63,8 +77,14 @@ pub enum Event {
     NeedServer,
     /// Transaction mode: the attached server finished the transaction.
     Release,
-    /// A message must be held whole and needs this much budget.
+    /// A client message must be held whole and needs this much budget.
     NeedBudget(usize),
+    /// A server message must be held whole and needs this much budget.
+    NeedServerBudget(usize),
+    /// A client message that holds budget did not arrive in time.
+    Stalled,
+    /// The client's statement definitions need this many more [`STATEMENT_CHUNK`]s of budget.
+    NeedStatementBudget(usize),
     /// The client closed the connection or sent `Terminate`.
     ClientGone,
     /// The server connection failed.
@@ -80,6 +100,8 @@ pub enum PumpError {
     Client(ProtocolError),
     Server(&'static str),
     TooManyStatements,
+    /// A client message that must be held whole is larger than the router holds.
+    TooLarge,
 }
 
 impl From<TrackError> for PumpError {
@@ -119,8 +141,15 @@ pub struct Pump<C> {
     pub tracker: Tracker,
     pub cs: ClientState,
     pub mode: PoolMode,
-    pub budget: Option<OwnedSemaphorePermit>,
+    /// The budget of the client message being received whole, and until when it must be in.
+    pub budget: Option<Share>,
+    hold_timer: Option<Pin<Box<Sleep>>>,
+    /// The budget of the server message being received whole.
+    pub server_budget: Option<Share>,
+    /// The budget of the client's statement definitions (transaction mode), in chunks.
+    pub statements_budget: Vec<Share>,
     max_message: usize,
+    max_held: usize,
     /// Bytes of the current client message still to pass through.
     pub c_stream_left: usize,
     /// Bytes of the current server message still to pass through.
@@ -148,6 +177,7 @@ impl<C: ClientIo> Pump<C> {
         cs: ClientState,
         mode: PoolMode,
         max_message: usize,
+        max_held: usize,
         ctl: Arc<SessionCtl>,
     ) -> Self {
         Self {
@@ -159,7 +189,11 @@ impl<C: ClientIo> Pump<C> {
             cs,
             mode,
             budget: None,
+            hold_timer: None,
+            server_budget: None,
+            statements_budget: Vec::new(),
             max_message,
+            max_held,
             c_stream_left: 0,
             s_stream_left: 0,
             s_stream_forward: false,
@@ -194,10 +228,42 @@ impl<C: ClientIo> Pump<C> {
             && self.server.as_ref().is_some_and(|s| s.rbuf.is_empty() && s.state.wbuf.is_empty())
     }
 
+    /// The budget for a client message of `bytes`: it must then arrive at 1 MiB/s at least,
+    /// after 10 s of grace, or the session ends (nothing keeps a share without progress).
+    pub fn hold(&mut self, share: Share, bytes: usize) {
+        let within = Duration::from_secs(10) + Duration::from_millis((bytes >> 10) as u64);
+        self.budget = Some(share);
+        self.hold_timer = Some(Box::pin(tokio::time::sleep(within)));
+    }
+
+    fn held(&mut self) {
+        self.budget = None;
+        self.hold_timer = None;
+    }
+
+    /// The chunks of budget the statement definitions need beyond those they have; gives back
+    /// what they no longer need (keeping one chunk of slack).
+    fn statement_chunks_needed(&mut self) -> Option<usize> {
+        let need = self.cs.statements.bytes();
+        let have = self.statements_budget.len() * STATEMENT_CHUNK;
+        if need > have {
+            return Some((need - have).div_ceil(STATEMENT_CHUNK));
+        }
+        while self.statements_budget.len() * STATEMENT_CHUNK >= need + 2 * STATEMENT_CHUNK {
+            self.statements_budget.pop();
+        }
+        None
+    }
+
     pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, PumpError>> {
         loop {
             if let Some(reason) = self.ctl.poll_killed(cx) {
                 return Poll::Ready(Ok(Event::Killed(reason)));
+            }
+            if let Some(timer) = self.hold_timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(Ok(Event::Stalled));
             }
             self.progress = false;
 
@@ -283,6 +349,9 @@ impl<C: ClientIo> Pump<C> {
                 Ok(None) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
+            if let Some(chunks) = self.statement_chunks_needed() {
+                return Poll::Ready(Ok(Event::NeedStatementBudget(chunks)));
+            }
             if self.should_release() {
                 return Poll::Ready(Ok(Event::Release));
             }
@@ -306,10 +375,13 @@ impl<C: ClientIo> Pump<C> {
         }
     }
 
+    /// Whether a large message of this type passes without being held: a `Bind` is rewritten
+    /// from its head (crate::session::tracker::Tracker::on_client_bind_head), a `Parse` in
+    /// transaction mode is held whole (its statement is remembered).
     fn can_stream(&self, tag: u8) -> bool {
         match tag {
-            frontend::QUERY | frontend::FUNCTION_CALL | frontend::COPY_DATA => true,
-            frontend::PARSE | frontend::BIND => !self.cs.rewrite,
+            frontend::QUERY | frontend::FUNCTION_CALL | frontend::COPY_DATA | frontend::BIND => true,
+            frontend::PARSE => !self.cs.rewrite,
             _ => false,
         }
     }
@@ -366,6 +438,10 @@ impl<C: ClientIo> Pump<C> {
             }
             let total = h.total_len();
             let whole = self.cin.len() >= total;
+            if whole {
+                // In: only waiting for a server now (which has its own time limit).
+                self.hold_timer = None;
+            }
             if self.discard_until_sync && self.server.is_none() {
                 if !whole {
                     self.discard_left = total - self.cin.len();
@@ -380,6 +456,9 @@ impl<C: ClientIo> Pump<C> {
                 }
                 self.progress = true;
                 continue;
+            }
+            if !self.can_stream(h.tag) && total > self.max_held {
+                return Err(PumpError::TooLarge);
             }
 
             if self.server.is_none() {
@@ -431,6 +510,25 @@ impl<C: ClientIo> Pump<C> {
                 return Ok(None);
             }
             if !whole {
+                if streamable && total > STREAM_THRESHOLD && h.tag == frontend::BIND && !self.tracker.skipping() {
+                    // Rewritten from its head (the two names), the rest streams.
+                    let Some(names) = bind_names_len(&self.cin[5..]) else {
+                        if self.cin.len() - 5 > MAX_BIND_NAMES {
+                            return Err(PumpError::Client(ProtocolError("invalid Bind")));
+                        }
+                        return Ok(None);
+                    };
+                    self.tracker.on_client_bind_head(
+                        &self.cin[5..5 + names],
+                        h.body_len,
+                        &mut self.cs,
+                        &mut s.state,
+                    )?;
+                    self.cin.advance(5 + names);
+                    self.c_stream_left = h.body_len - names;
+                    self.progress = true;
+                    continue;
+                }
                 if streamable && total > STREAM_THRESHOLD {
                     self.tracker.on_client_streamed(h.tag)?;
                     let n = self.cin.len();
@@ -448,7 +546,7 @@ impl<C: ClientIo> Pump<C> {
             }
             let msg = self.cin.split_to(total);
             self.tracker.on_client(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
-            self.budget = None;
+            self.held();
             self.progress = true;
         }
     }
@@ -491,14 +589,18 @@ impl<C: ClientIo> Pump<C> {
                     self.progress = true;
                     continue;
                 }
-                if total > MAX_HELD_SERVER_MESSAGE {
+                if total > self.max_held {
                     return Err(PumpError::Server("server message too large"));
+                }
+                if total > STREAM_THRESHOLD && self.server_budget.is_none() {
+                    return Ok(Some(Event::NeedServerBudget(total)));
                 }
                 s.rbuf.reserve(total - s.rbuf.len());
                 break;
             }
             let msg = s.rbuf.split_to(total);
             self.tracker.on_server(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
+            self.server_budget = None;
             self.progress = true;
         }
         if let Some(e) = self.tracker.internal_error.take() {

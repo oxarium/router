@@ -7,6 +7,7 @@
 //! (transaction or session mode), wakes sleeping databases through their
 //! node agent, and reports per-database statistics.
 
+pub mod budget;
 pub mod cancel;
 pub mod config;
 pub mod cpclient;

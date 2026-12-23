@@ -11,24 +11,48 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+use crate::budget::Source;
 use crate::preamble;
 use crate::protocol::backend::{self, Severity};
 use crate::router::Router;
 use crate::session::{self, Entry};
 
-/// Counts a client connection for its lifetime.
-struct ConnSlot(Arc<Router>);
+/// Counts a client connection for its lifetime, also by its address when it has one.
+struct ConnSlot(Arc<Router>, Option<Source>);
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::AcqRel);
+        if let Some(source) = self.1 {
+            let mut by = self.0.connections_by_source.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(n) = by.get_mut(&source) {
+                *n -= 1;
+                if *n == 0 {
+                    by.remove(&source);
+                }
+            }
+        }
     }
 }
 
-fn take_slot(router: &Arc<Router>) -> Option<ConnSlot> {
+/// A slot within the caps: all connections, and those of one address (`source`; the control
+/// plane's connections are not counted by address).
+fn take_slot(router: &Arc<Router>, source: Option<Source>) -> Option<ConnSlot> {
     let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
-    let slot = ConnSlot(router.clone());
-    (n <= router.config.max_client_connections).then_some(slot)
+    let mut slot = ConnSlot(router.clone(), None);
+    if n > router.config.max_client_connections {
+        return None;
+    }
+    if let Some(source) = source {
+        let mut by = router.connections_by_source.lock().unwrap_or_else(|p| p.into_inner());
+        let of_source = by.entry(source).or_insert(0);
+        if *of_source >= router.config.max_connections_per_source {
+            return None;
+        }
+        *of_source += 1;
+        slot.1 = Some(source);
+    }
+    Some(slot)
 }
 
 /// Refuses a connection over the global cap with a Postgres error.
@@ -63,7 +87,7 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
         }
         let _ = stream.set_nodelay(true);
         crate::sockopt::client(&stream);
-        let Some(slot) = take_slot(&router) else {
+        let Some(slot) = take_slot(&router, Some(Source::of(peer.ip()))) else {
             tokio::spawn(refuse(stream));
             continue;
         };
@@ -98,7 +122,7 @@ pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
         };
         let _ = stream.set_nodelay(true);
         crate::sockopt::client(&stream);
-        let Some(slot) = take_slot(&router) else {
+        let Some(slot) = take_slot(&router, None) else {
             continue;
         };
         let router = router.clone();
