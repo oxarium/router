@@ -282,15 +282,15 @@ impl<C: ClientIo> Pump<C> {
         self.hold_timer = Some(Box::pin(tokio::time::sleep(within)));
     }
 
-    /// How much of the client's input may wait in `cin`: a message held whole with its share,
-    /// otherwise a small message (or a `Bind`'s names); what streams passes [`HIGH_WATER`] at
-    /// a time, so a server that reads slowly does not make `cin` grow.
     /// How much may wait for the client before it is no longer read: [`HIGH_WATER`] with a
     /// server connection (there are few of them), [`FREE`] without.
     fn cout_limit(&self) -> usize {
         if self.server.is_some() { HIGH_WATER } else { FREE }
     }
 
+    /// How much of the client's input may wait in `cin`: a message held whole with its share,
+    /// otherwise a small message (or a `Bind`'s names); what streams passes [`HIGH_WATER`] at
+    /// a time, so a server that reads slowly does not make `cin` grow.
     fn cin_limit(&self) -> usize {
         let small = MAX_BIND_NAMES + 6;
         if self.budget.is_some() { self.held_total.max(small) } else { small }
