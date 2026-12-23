@@ -183,8 +183,9 @@ impl Sources {
     pub fn discover() -> Self {
         let cgroup = std::fs::read_to_string("/proc/self/cgroup")
             .ok()
-            .and_then(|text| cgroup_path(&text))
-            .map(|path| PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+            .and_then(|text| {
+                cgroup_path(&text).map(|path| PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+            })
             .filter(|dir| dir.join("memory.current").exists());
         let limit = cgroup
             .as_ref()

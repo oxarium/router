@@ -170,7 +170,7 @@ impl Router {
     /// Ends the sessions that moved nothing for a second and hold the most, until what is used
     /// would be under half (crate::pressure::pick).
     fn shed(&self, reading: &crate::pressure::Reading) -> usize {
-        use crate::pressure::{Candidate, machine_queues, now_ms, pick};
+        use crate::pressure::{Candidate, STILL_FOR, machine_queues, now_ms, pick};
         let now = now_ms();
         let mut ctls = Vec::new();
         let mut given_back = 0u64;
