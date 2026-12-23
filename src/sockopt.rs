@@ -27,12 +27,13 @@ pub const SERVER_USER_TIMEOUT_MS: u32 = 30_000;
 /// a client that read fast and then stopped grows to `tcp_wmem`'s 4 MiB, charged to the router's
 /// container where no budget of its own sees it; what is under way is not bounded by it.
 pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
-/// The receive buffer the router asks for on its sockets to Postgres (the kernel doubles it to
-/// what an unread socket starts with, 128 KiB; it only stops it from growing to `tcp_rmem`'s
-/// 6 MiB). The router stops reading a server whose client does not read: without it each such
-/// server socket holds megabytes of the answer in the kernel, charged to the router's container.
-/// Never on client sockets: a small window slows uploads from far away.
-pub const SERVER_RECEIVE_BUFFER: u32 = 64 << 10;
+/// The receive buffer the router asks for on its sockets to Postgres (the kernel doubles it, to
+/// 256 KiB; it stops it from growing to `tcp_rmem`'s 6 MiB). The router stops reading a server
+/// whose client does not read: without it each such server socket holds megabytes of the answer
+/// in the kernel, charged to the router's container. 64 KiB lost 91 % of a 64 MiB `SELECT` at
+/// 1 ms between the router and Postgres (848 to 76 MB/s). Never on client sockets: a small
+/// window slows uploads from far away.
+pub const SERVER_RECEIVE_BUFFER: u32 = 128 << 10;
 
 fn keepalive(fd: impl AsFd) -> rustix::io::Result<()> {
     sockopt::set_socket_keepalive(&fd, true)?;
