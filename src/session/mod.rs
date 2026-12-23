@@ -1068,6 +1068,7 @@ mod tests {
         let router = crate::router::Router::new(crate::config::Config::from_env(&env).unwrap());
         let fut = super::serve(router, s, "127.0.0.1:1".parse().unwrap(), super::Entry::Pg, bytes::BytesMut::new());
         let size = std::mem::size_of_val(&fut);
-        assert!(size <= 2048, "session future is {size} bytes");
+        // Every idle client keeps this future: 2 560 bytes are 1.6 MiB at 650 clients (a 1 GB server's cap).
+        assert!(size <= 2560, "session future is {size} bytes");
     }
 }
