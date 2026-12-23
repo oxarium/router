@@ -6,7 +6,13 @@ use std::time::{Duration, Instant};
 
 use oxarium_router_testkit::routes::{Keys, LoginSpec, new_password, new_ref};
 
-use crate::harness::{Env, TestResult, ensure, err, sqlstate, user};
+use bytes::BytesMut;
+use oxarium_router::protocol::{frontend, startup::build_startup};
+use oxarium_router::scram;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::harness::{Env, RouterHandle, TestResult, ensure, err, error_code, read_messages, sqlstate, user};
 
 fn until(seconds: i64) -> Result<time::OffsetDateTime, String> {
     (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
@@ -226,5 +232,127 @@ pub async fn the_upstream_key_changes_in_either_order(env: Arc<Env>) -> TestResu
     drop(held);
     h.stop().await;
     env.pg.psql(&format!("DROP ROLE IF EXISTS {role}")).await?;
+    Ok(())
+}
+
+/// One backend message: its tag and body.
+async fn read_one(s: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+    let mut head = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut head))
+        .await
+        .map_err(err("wait"))?
+        .map_err(err("read"))?;
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    s.read_exact(&mut body).await.map_err(err("read"))?;
+    Ok((head[0], body))
+}
+
+/// A client that got the server-first message and holds its last step.
+struct HeldHandshake {
+    s: TcpStream,
+    client_final: String,
+}
+
+async fn hold_handshake(h: &RouterHandle, login: &str, client_key: &[u8; 32]) -> Result<HeldHandshake, String> {
+    let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    s.write_all(&build_startup(&[("user", login), ("database", "main")])).await.map_err(err("startup"))?;
+    let (tag, body) = read_one(&mut s).await?;
+    ensure(tag == b'R' && body.get(..4) == Some(&10u32.to_be_bytes()[..]), "no SASL request")?;
+    let (exchange, first) = scram::client_first(&scram::new_nonce());
+    let mut out = BytesMut::new();
+    frontend::put_sasl_initial(&mut out, "SCRAM-SHA-256", first.as_bytes());
+    s.write_all(&out).await.map_err(err("client-first"))?;
+    let (tag, body) = read_one(&mut s).await?;
+    ensure(tag == b'R' && body.get(..4) == Some(&11u32.to_be_bytes()[..]), "no server-first")?;
+    let client_final =
+        scram::client_final(&exchange, &body[4..], client_key).map_err(|e| format!("client-final: {e:?}"))?.message;
+    Ok(HeldHandshake { s, client_final })
+}
+
+impl HeldHandshake {
+    /// Sends the client-final and one query: whether the query was answered, and the error codes.
+    async fn finish(mut self) -> Result<(bool, Vec<String>), String> {
+        let mut out = BytesMut::new();
+        frontend::put_sasl_response(&mut out, self.client_final.as_bytes());
+        frontend::put_query(&mut out, "SELECT 1");
+        self.s.write_all(&out).await.map_err(err("client-final"))?;
+        let msgs = read_messages(&mut self.s, Duration::from_secs(3)).await;
+        let answered = msgs.iter().any(|(tag, _)| *tag == b'D' || *tag == b'C');
+        let errors = msgs.iter().filter(|(tag, _)| *tag == b'E').map(|(_, b)| error_code(b)).collect();
+        Ok((answered, errors))
+    }
+}
+
+/// A handshake held open across a change of the routes: it finishes with the keys of the old
+/// snapshot, after the change ended the sessions, and must not get a query answered: refused
+/// (`28P01`) or ended (`57P01`). (a) an
+/// `immediately` rotation, (b) a removed session login, (c) the end of a previous password.
+pub async fn a_held_handshake_does_not_outlive_a_revocation(env: Arc<Env>) -> TestResult {
+    let (mut db, _) = env.database(4);
+    let old = db.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).ok_or("app login")?;
+    let access_keys = Keys::derive(&new_password(), 4096);
+    let s_login = "s_4vq7m2xk";
+    db.logins.push(LoginSpec {
+        user: s_login.into(),
+        role: "readonly".into(),
+        mode: "session",
+        keys: access_keys.clone(),
+        expires_at: Some(until(3600)?),
+    });
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let app = user("app", &db);
+
+    // Nothing changes: the held handshake goes through (the test itself works).
+    let held = hold_handshake(&h, &app, &old.client_key).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (answered, errors) = held.finish().await?;
+    ensure(answered && errors.is_empty(), format!("unchanged: answered {answered}, {errors:?}"))?;
+
+    // (b) The session login is revoked while its handshake waits.
+    let held = hold_handshake(&h, &user(s_login, &db), &access_keys.client_key).await?;
+    h.wait_generation(env.cp.modify(&db.db_ref, |d| d.logins.retain(|l| l.user != s_login))).await?;
+    let (answered, errors) = held.finish().await?;
+    ensure(
+        !answered && errors.iter().any(|c| c == "57P01" || c == "28P01"),
+        format!("revoked login: answered {answered}, {errors:?}"),
+    )?;
+
+    // (c) The old password ends (`until`) while its handshake waits.
+    let new = rotated(&old, &new_password());
+    let ends = until(2)?;
+    h.wait_generation(env.cp.modify(&db.db_ref, |d| {
+        if let Some(l) = d.logins.iter_mut().find(|l| l.user == "app") {
+            l.keys = new.clone();
+        }
+        d.previous_logins = vec![("app".into(), old.clone(), ends)];
+    }))
+    .await?;
+    let held = hold_handshake(&h, &app, &old.client_key).await?;
+    let wait = (ends - time::OffsetDateTime::now_utc()).unsigned_abs() + Duration::from_millis(500);
+    tokio::time::sleep(wait).await;
+    let (answered, errors) = held.finish().await?;
+    ensure(
+        !answered && errors.iter().any(|c| c == "57P01" || c == "28P01"),
+        format!("ended password: answered {answered}, {errors:?}"),
+    )?;
+
+    // (a) An `immediately` rotation while a handshake with the current password waits.
+    let held = hold_handshake(&h, &app, &new.client_key).await?;
+    let newest = rotated(&old, &new_password());
+    h.wait_generation(env.cp.modify(&db.db_ref, |d| {
+        if let Some(l) = d.logins.iter_mut().find(|l| l.user == "app") {
+            l.keys = newest.clone();
+        }
+        d.previous_logins.clear();
+    }))
+    .await?;
+    let (answered, errors) = held.finish().await?;
+    ensure(
+        !answered && errors.iter().any(|c| c == "57P01" || c == "28P01"),
+        format!("leaked password: answered {answered}, {errors:?}"),
+    )?;
+    h.stop().await;
     Ok(())
 }

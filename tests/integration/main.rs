@@ -67,6 +67,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rotation::an_immediate_rotation_ends_the_old_connections,
         rotation::the_old_password_ends_on_time_without_the_control_plane,
         rotation::the_upstream_key_changes_in_either_order,
+        rotation::a_held_handshake_does_not_outlive_a_revocation,
         control::trusted_console,
         control::relay_tunnel,
         control::refused_client_certificates,
