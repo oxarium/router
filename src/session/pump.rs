@@ -52,10 +52,16 @@ const SERVER_READ_CHUNK: usize = 32 * 1024;
 const HIGH_WATER: usize = 64 * 1024;
 /// Larger messages of pass-through types stream instead of being held.
 pub const STREAM_THRESHOLD: usize = 64 * 1024;
+/// What a client may make the router hold without a share, each way, while it has no server
+/// connection: a message that is not whole after this much takes a share (or streams), and the
+/// router's own answers stop the client here. A server connection is released only once what
+/// waits for the client is below it.
+pub const FREE: usize = 8 << 10;
 /// Statement definitions take budget in pieces of this size.
 pub const STATEMENT_CHUNK: usize = 16 << 10;
-/// The portal and statement names of a `Bind` are found within this much of its body.
-const MAX_BIND_NAMES: usize = 64 * 1024;
+/// The portal and statement names of a `Bind` are found within this much of its body
+/// (Postgres keeps 63 bytes of each).
+const MAX_BIND_NAMES: usize = FREE;
 
 /// The length of a `Bind`'s two names (with their NULs) at the start of `body`, once both
 /// have arrived.
@@ -279,6 +285,12 @@ impl<C: ClientIo> Pump<C> {
     /// How much of the client's input may wait in `cin`: a message held whole with its share,
     /// otherwise a small message (or a `Bind`'s names); what streams passes [`HIGH_WATER`] at
     /// a time, so a server that reads slowly does not make `cin` grow.
+    /// How much may wait for the client before it is no longer read: [`HIGH_WATER`] with a
+    /// server connection (there are few of them), [`FREE`] without.
+    fn cout_limit(&self) -> usize {
+        if self.server.is_some() { HIGH_WATER } else { FREE }
+    }
+
     fn cin_limit(&self) -> usize {
         let small = MAX_BIND_NAMES + 6;
         if self.budget.is_some() { self.held_total.max(small) } else { small }
@@ -371,7 +383,7 @@ impl<C: ClientIo> Pump<C> {
             // Not while the client does not read what it is owed (the router's answers go to
             // `cout` too), nor past MAX_OWED.
             let server_room = self.server.as_ref().is_none_or(|s| s.state.wbuf.len() < HIGH_WATER);
-            let client_room = self.cout.len() < HIGH_WATER && self.tracker.owed() < MAX_OWED;
+            let client_room = self.cout.len() < self.cout_limit() && self.tracker.owed() < MAX_OWED;
             if server_room && client_room && self.cin.len() < self.cin_limit() {
                 let ready = if self.cin.capacity() == 0 {
                     match self.client.poll_read_ready(cx) {
@@ -497,7 +509,7 @@ impl<C: ClientIo> Pump<C> {
                 self.progress = true;
                 continue;
             }
-            if self.cout.len() >= HIGH_WATER {
+            if self.cout.len() >= self.cout_limit() {
                 return Ok(None);
             }
             if self.tracker.owed() >= MAX_OWED {
@@ -564,7 +576,7 @@ impl<C: ClientIo> Pump<C> {
                     if self.can_stream(h.tag) && total > STREAM_THRESHOLD {
                         return Ok(Some(Event::NeedServer));
                     }
-                    if total > STREAM_THRESHOLD && self.budget.is_none() {
+                    if total > FREE && self.budget.is_none() {
                         return Ok(Some(Event::NeedBudget(total)));
                     }
                     self.cin.reserve(total - self.cin.len());
@@ -590,7 +602,7 @@ impl<C: ClientIo> Pump<C> {
                             return Ok(Some(Event::NeedServer));
                         }
                         if !t.name.is_empty() {
-                            let name = t.name.to_vec();
+                            let name = super::tracker::statement_name(t.name).to_vec();
                             self.cs.statements.remove(&name);
                         }
                         self.cin.advance(total);
@@ -641,7 +653,7 @@ impl<C: ClientIo> Pump<C> {
                     self.progress = true;
                     continue;
                 }
-                if total > STREAM_THRESHOLD && self.budget.is_none() {
+                if total > FREE && self.budget.is_none() {
                     return Ok(Some(Event::NeedBudget(total)));
                 }
                 self.cin.reserve(total - self.cin.len());
@@ -745,6 +757,9 @@ impl<C: ClientIo> Pump<C> {
             && self.s_stream_left == 0
             && self.c_stream_left == 0
             && self.tracker.is_idle()
+            // Whoever reads slowly keeps a server connection of its own database (no more than
+            // FREE stays behind without one).
+            && self.cout.len() < FREE
             && self.server.as_ref().is_some_and(|s| s.rbuf.is_empty() && s.state.wbuf.is_empty())
     }
 }

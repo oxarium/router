@@ -84,6 +84,16 @@ pub struct ClientState {
     pub max_server_statements: usize,
 }
 
+/// The bytes of a statement name Postgres keeps (NAMEDATALEN - 1): it cuts longer names without
+/// an error, so names equal up to here are one statement there. The router cuts them where it
+/// reads them (a name of 64 KiB would otherwise be kept for every owed `Parse` and `Close`).
+pub const NAME_BYTES: usize = 63;
+
+/// A statement name as Postgres keeps it.
+pub fn statement_name(name: &[u8]) -> &[u8] {
+    &name[..name.len().min(NAME_BYTES)]
+}
+
 /// What a client's tracked parameters may take together (`SET search_path` to a few MiB would
 /// otherwise be kept and sent to every server connection it uses).
 pub const MAX_TRACKED_BYTES: usize = 8 << 10;
@@ -189,11 +199,11 @@ impl Tracker {
         }
         let name = match tag {
             frontend::BIND => match parse_bind_head(body) {
-                Ok(head) => head.statement,
+                Ok(head) => statement_name(head.statement),
                 Err(_) => return 0,
             },
             frontend::DESCRIBE => match parse_target(body) {
-                Ok(t) if t.kind == b'S' => t.name,
+                Ok(t) if t.kind == b'S' => statement_name(t.name),
                 _ => return 0,
             },
             _ => return 0,
@@ -293,7 +303,7 @@ impl Tracker {
                 let head = parse_bind_head(body)?;
                 self.in_extended = true;
                 let def = if cs.rewrite && !head.statement.is_empty() {
-                    cs.statements.get(head.statement).cloned()
+                    cs.statements.get(statement_name(head.statement)).cloned()
                 } else {
                     None
                 };
@@ -317,7 +327,7 @@ impl Tracker {
                 let t = parse_target(body)?;
                 self.in_extended = true;
                 let def = if cs.rewrite && t.kind == b'S' && !t.name.is_empty() {
-                    cs.statements.get(t.name).cloned()
+                    cs.statements.get(statement_name(t.name)).cloned()
                 } else {
                     None
                 };
@@ -336,12 +346,9 @@ impl Tracker {
                 if cs.rewrite && t.kind == b'S' && !t.name.is_empty() {
                     // Server-side statements are shared; only the client's
                     // name goes away.
-                    let previous = cs.statements.remove(t.name);
-                    self.push_synthetic(
-                        backend::CLOSE_COMPLETE,
-                        Some(ClientUndo { name: t.name.into(), previous }),
-                        out,
-                    );
+                    let name = statement_name(t.name);
+                    let previous = cs.statements.remove(name);
+                    self.push_synthetic(backend::CLOSE_COMPLETE, Some(ClientUndo { name: name.into(), previous }), out);
                 } else {
                     srv.wbuf.extend_from_slice(msg);
                     self.fifo.push_back(Expect::Close { swallow: false, evicted: None });
@@ -379,8 +386,11 @@ impl Tracker {
     ) -> Result<(), TrackError> {
         let head = parse_bind_head(names)?;
         self.in_extended = true;
-        let def =
-            if cs.rewrite && !head.statement.is_empty() { cs.statements.get(head.statement).cloned() } else { None };
+        let def = if cs.rewrite && !head.statement.is_empty() {
+            cs.statements.get(statement_name(head.statement)).cloned()
+        } else {
+            None
+        };
         let rest = body_len - head.rest_at;
         match def {
             Some(def) => {
@@ -432,12 +442,13 @@ impl Tracker {
             self.fifo.push_back(Expect::Parse { swallow: false, server_undo: None, client_undo: None });
             return Ok(());
         }
-        if cs.statements.len() >= cs.max_statements && cs.statements.get(p.name).is_none() {
+        let name = statement_name(p.name);
+        if cs.statements.len() >= cs.max_statements && cs.statements.get(name).is_none() {
             return Err(TrackError::TooManyStatements);
         }
         let def = def.unwrap_or_else(|| Arc::new(StmtDef::new(p.query, p.param_types, cs.search_path())));
-        let previous = cs.statements.insert(p.name, def.clone());
-        let client_undo = Some(ClientUndo { name: p.name.into(), previous });
+        let previous = cs.statements.insert(name, def.clone());
+        let client_undo = Some(ClientUndo { name: name.into(), previous });
         if srv.statements.contains(&def.id) {
             srv.statements.touch(def.id);
             self.push_synthetic(backend::PARSE_COMPLETE, client_undo, out);
