@@ -135,6 +135,8 @@ pub struct SessionCtl {
     waker: AtomicWaker,
     /// Upstream generation of the attached server connection (0: none).
     pub attached_gen: AtomicU64,
+    /// Its server connection is a `platform` one, outside the pool's slots.
+    pub platform: std::sync::atomic::AtomicBool,
     /// When the session last moved a byte (crate::pressure::Pressure::now_ms).
     pub moved_ms: AtomicU64,
     /// What the router queues for the session (its buffers both ways).
@@ -218,6 +220,8 @@ pub enum AcquireError {
     Gone,
     /// Session-mode clients already hold their share of the pool (`53300`).
     SessionLimit,
+    /// The session was killed while it waited (never from the pool itself).
+    Killed(KillReason),
 }
 
 enum Grant {
@@ -305,6 +309,58 @@ impl DbStats {
         samples.append(&mut w);
         samples.truncate(10_000);
         *w = samples;
+    }
+}
+
+/// A waiter's receiver: dropped with a grant in it (the waiting future was dropped after
+/// `release` or `grant_slots` sent it, before it was polled again: a session killed or timed out
+/// at that moment), it gives back what it holds, so that `total` stays true.
+struct GrantGuard<'a> {
+    pool: &'a DbPool,
+    rx: oneshot::Receiver<Grant>,
+}
+
+impl Drop for GrantGuard<'_> {
+    fn drop(&mut self) {
+        self.rx.close();
+        match self.rx.try_recv() {
+            // As if its session had used it: the next waiter gets it.
+            Ok(Grant::Conn(c)) => self.pool.release(*c, true),
+            Ok(Grant::Slot) => {
+                let mut st = self.pool.lock();
+                st.total = st.total.saturating_sub(1);
+                st.grant_slots();
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Gives a session-mode slot back unless defused.
+struct SessionSlotGuard<'a> {
+    pool: &'a DbPool,
+    armed: bool,
+}
+
+impl Drop for SessionSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.give_back_session_slot();
+        }
+    }
+}
+
+/// Gives a `platform` permit back unless defused.
+struct PlatformGuard<'a> {
+    pool: &'a DbPool,
+    armed: bool,
+}
+
+impl Drop for PlatformGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.platform.give_back();
+        }
     }
 }
 
@@ -423,6 +479,21 @@ impl DbPool {
             ctl.kill(reason);
         }
         route
+    }
+
+    /// Slots counted that are neither idle, nor attached to a session, nor being opened: none,
+    /// unless one was lost. Exact only for a pool with nothing being opened (`/healthz`, for the
+    /// tests at the end of an attack).
+    pub fn unaccounted_slots(&self) -> usize {
+        let attached = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|s| s.ctl.attached_gen.load(Ordering::Acquire) != 0 && !s.ctl.platform.load(Ordering::Relaxed))
+            .count();
+        let st = self.lock();
+        st.total.saturating_sub(st.idle.len() + attached)
     }
 
     /// The sessions' controls (crate::pressure).
@@ -550,7 +621,7 @@ impl DbPool {
                 } else {
                     let (tx, rx) = oneshot::channel();
                     st.waiters.push_back(Waiter { role: role.clone(), tx });
-                    Step::Wait(rx)
+                    Step::Wait(GrantGuard { pool: self, rx })
                 }
             };
             drop(dead);
@@ -562,13 +633,14 @@ impl DbPool {
                     }
                     return self.open_counted(router, role).await;
                 }
-                Step::Wait(mut rx) => match tokio::time::timeout_at(deadline, &mut rx).await {
+                Step::Wait(mut waiting) => match tokio::time::timeout_at(deadline, &mut waiting.rx).await {
                     Ok(Ok(Grant::Conn(c))) => return Ok(*c),
                     Ok(Ok(Grant::Slot)) => return self.open_counted(router, role).await,
                     Ok(Err(_)) => continue,
                     Err(_) => {
-                        rx.close();
-                        return match rx.try_recv() {
+                        // A grant sent just as the time ran out is used, not given back.
+                        waiting.rx.close();
+                        return match waiting.rx.try_recv() {
                             Ok(Grant::Conn(c)) => Ok(*c),
                             Ok(Grant::Slot) => self.open_counted(router, role).await,
                             Err(_) => Err(AcquireError::QueueTimeout),
@@ -585,16 +657,12 @@ impl DbPool {
     /// to leave, then refuses with [`AcquireError::SessionLimit`].
     pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
         self.take_session_slot(SESSION_WAIT).await?;
-        match self.acquire(router, role).await {
-            Ok(mut conn) => {
-                conn.session = true;
-                Ok(conn)
-            }
-            Err(e) => {
-                self.give_back_session_slot();
-                Err(e)
-            }
-        }
+        // Given back on an error, and if this future is dropped while it waits.
+        let mut slot = SessionSlotGuard { pool: self, armed: true };
+        let mut conn = self.acquire(router, role).await?;
+        slot.armed = false;
+        conn.session = true;
+        Ok(conn)
     }
 
     /// Counts a session client against [`session_cap`], waiting up to
@@ -639,23 +707,16 @@ impl DbPool {
             Ok(Err(_)) => return Err(AcquireError::Gone),
             Err(_) => return Err(AcquireError::QueueTimeout),
         }
-        let opened = async {
-            self.wait_servable(router).await?;
-            if self.lock().closed {
-                return Err(AcquireError::Gone);
-            }
-            self.open(router, role).await
-        };
-        match opened.await {
-            Ok(mut conn) => {
-                conn.platform = true;
-                Ok(conn)
-            }
-            Err(e) => {
-                self.platform.give_back();
-                Err(e)
-            }
+        // Given back on an error, and if this future is dropped while it opens.
+        let mut permit = PlatformGuard { pool: self, armed: true };
+        self.wait_servable(router).await?;
+        if self.lock().closed {
+            return Err(AcquireError::Gone);
         }
+        let mut conn = self.open(router, role).await?;
+        permit.armed = false;
+        conn.platform = true;
+        Ok(conn)
     }
 
     /// Returns a connection. `reusable`: its state is known to be clean.
@@ -944,10 +1005,10 @@ async fn wait_change(rx: &mut tokio::sync::watch::Receiver<u64>, deadline: tokio
     matches!(tokio::time::timeout_at(deadline, rx.changed()).await, Ok(Ok(())))
 }
 
-enum Step {
+enum Step<'a> {
     Got(ServerConn),
     Open(Option<ServerConn>),
-    Wait(oneshot::Receiver<Grant>),
+    Wait(GrantGuard<'a>),
 }
 
 /// All pools, by database ref.
@@ -1091,6 +1152,104 @@ mod tests {
         share.resize(2);
         share.give_back();
         assert_eq!(share.permits.available_permits(), 2, "a shrink then a grow cancel out");
+    }
+
+    fn router() -> Arc<crate::router::Router> {
+        let env: HashMap<String, String> = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://127.0.0.1:1"),
+            ("OXARIUM_ROUTER_PG_LISTEN", "127.0.0.1:0"),
+            ("OXARIUM_ROUTER_CONTROL_LISTEN", "127.0.0.1:0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        crate::router::Router::new(crate::config::Config::from_env(&env).unwrap())
+    }
+
+    /// A pool of `size` with an upstream, all of it counted as out (nothing idle).
+    fn full_pool(size: usize) -> Arc<DbPool> {
+        let pool = Arc::new(DbPool::new(Arc::new(DbRoute {
+            db_ref: "bbbbbbbbbbbbbb".to_owned(),
+            database_id: "db".to_owned(),
+            status: DbStatus::Ready,
+            upstream: Some(crate::routes::Upstream {
+                instance_id: "i".to_owned(),
+                node_id: "n".to_owned(),
+                addr: "127.0.0.1:1".parse().unwrap(),
+                wake: None,
+            }),
+            pool_size: size,
+            max_clients: 100,
+            platform_size: 0,
+            roles: HashMap::new(),
+            logins: HashMap::new(),
+            traffic: None,
+        })));
+        pool.lock().total = size;
+        pool
+    }
+
+    /// A server connection of `role` over a local socket pair.
+    async fn conn(role: &Arc<str>) -> (super::ServerConn, tokio::net::TcpStream) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (peer, _) = l.accept().await.unwrap();
+        let conn = super::ServerConn {
+            stream,
+            role: role.clone(),
+            addr,
+            upstream_gen: 1,
+            cancel: Arc::new(crate::cancel::CancelTarget::new(addr, 1, 1)),
+            state: Default::default(),
+            last_used: std::time::Instant::now(),
+            rbuf: bytes::BytesMut::new(),
+            session: false,
+            platform: false,
+            tightened: false,
+            inode: 0,
+        };
+        (conn, peer)
+    }
+
+    /// A session killed (or timed out) just after `release` handed its waiting `acquire` a
+    /// connection, before that future was polled again: the connection goes on to the next.
+    /// No timing: the waiting future is polled by hand.
+    #[tokio::test]
+    async fn a_connection_granted_to_a_dropped_waiter_is_not_lost() {
+        use std::task::{Context, Poll, Waker};
+        let (router, pool, role): (_, _, Arc<str>) = (router(), full_pool(1), "app".into());
+        let mut cx = Context::from_waker(Waker::noop());
+        let (c, _peer) = conn(&role).await;
+        let mut waiting = Box::pin(pool.acquire(&router, &role));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending(), "the pool is full: it waits");
+        assert_eq!(pool.lock().waiters.len(), 1);
+        pool.release(c, true);
+        assert!(pool.lock().idle.is_empty(), "handed to the waiter");
+        drop(waiting);
+        {
+            let st = pool.lock();
+            assert_eq!((st.total, st.idle.len(), st.waiters.len()), (1, 1, 0), "back in the pool");
+        }
+        let mut next = Box::pin(pool.acquire(&router, &role));
+        assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "the next one gets it at once");
+    }
+
+    /// The same for a slot: a connection closed instead of reused gives its slot to the waiter
+    /// (`grant_slots`), whose future is then dropped: the slot is free again.
+    #[tokio::test]
+    async fn a_slot_granted_to_a_dropped_waiter_is_not_lost() {
+        use std::task::{Context, Waker};
+        let (router, pool, role): (_, _, Arc<str>) = (router(), full_pool(1), "app".into());
+        let mut cx = Context::from_waker(Waker::noop());
+        let (c, _peer) = conn(&role).await;
+        let mut waiting = Box::pin(pool.acquire(&router, &role));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        pool.release(c, false);
+        assert_eq!(pool.lock().total, 1, "the slot is counted for the waiter");
+        drop(waiting);
+        let st = pool.lock();
+        assert_eq!((st.total, st.waiters.len()), (0, 0), "the slot is free again");
     }
 
     #[test]

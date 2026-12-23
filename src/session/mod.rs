@@ -463,6 +463,10 @@ fn acquire_error(e: &AcquireError) -> (String, String) {
         }
         AcquireError::Upstream(f) => (f.code.clone(), f.message.clone()),
         AcquireError::SessionLimit => ("53300".to_owned(), "too many session connections for this database".to_owned()),
+        AcquireError::Killed(reason) => {
+            let (code, message) = reason.error();
+            (code.to_owned(), message.to_owned())
+        }
     }
 }
 
@@ -637,6 +641,7 @@ async fn setup<C: ClientIo>(
                     return None;
                 }
             };
+            ctl.platform.store(conn.platform, Ordering::Relaxed);
             ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
             cancel.key.attach(conn.cancel.clone());
             let mut statements: Vec<String> = Vec::new();
@@ -703,17 +708,21 @@ enum Ended {
     Error,
 }
 
-/// `work`, or the reason the session was killed meanwhile (a session waiting for a server is
-/// not polled otherwise).
-async fn until_killed<T>(ctl: &SessionCtl, work: impl std::future::Future<Output = T>) -> Result<T, KillReason> {
+/// A server connection, or [`AcquireError::Killed`] if the session was killed meanwhile (a
+/// session waiting for a server is not polled otherwise). One level of `Result`, as before: the
+/// value of the `match` over it lives across the awaits in its arms, in every idle session.
+async fn until_killed(
+    ctl: &SessionCtl,
+    work: impl std::future::Future<Output = Result<ServerConn, AcquireError>>,
+) -> Result<ServerConn, AcquireError> {
     let kill = std::future::poll_fn(|cx| match ctl.poll_killed(cx) {
         Some(reason) => std::task::Poll::Ready(reason),
         None => std::task::Poll::Pending,
     });
     tokio::select! {
         biased;
-        reason = kill => Err(reason),
-        done = work => Ok(done),
+        reason = kill => Err(AcquireError::Killed(reason)),
+        done = work => done,
     }
 }
 
@@ -745,8 +754,8 @@ async fn run<C: ClientIo>(
         match event {
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
             Ok(Event::NeedServer) => match Box::pin(until_killed(ctl, pool.acquire(router, role))).await {
-                Err(reason) => return Box::pin(killed(pump, reason)).await,
-                Ok(Ok(mut conn)) => {
+                Err(AcquireError::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
+                Ok(mut conn) => {
                     let now = std::time::Instant::now();
                     pool.stats.queue_wait.record(now.saturating_duration_since(asked));
                     pump.attached_at = Some(now);
@@ -765,7 +774,7 @@ async fn run<C: ClientIo>(
                         s.state.statements.new_batch();
                     }
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     pool.stats.error();
                     let (code, message) = acquire_error(&e);
                     fatal(&mut pump.client, &mut pump.cout, &code, &message).await;

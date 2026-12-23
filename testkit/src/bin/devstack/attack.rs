@@ -159,8 +159,26 @@ pub async fn run(args: &Args) -> bool {
             }
             None => seen,
         };
+        // Every slot of every pool idle or attached to a session (a connection being opened may
+        // still be on its way for a moment): a lost slot never comes back.
+        let mut lost = None;
+        if alive {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let n = stack.health().await.and_then(|h| h["pool_slots_unaccounted"].as_u64());
+                lost = n;
+                if n == Some(0) || Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         let note = if alive { note } else { format!("{note} | ended: {}", stack.ended().unwrap_or_default()) };
-        let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
+        let note = match lost {
+            Some(0) | None => note,
+            Some(n) => format!("{note} | pool slots lost: {n}"),
+        };
+        let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0 && lost.unwrap_or(0) == 0;
         passed &= ok;
         let peak = *peak.lock().unwrap();
         let near = peak.at.and_then(|at| probes.p99_near(at)).map_or("-".to_owned(), |p| format!("{p:.0} ms"));

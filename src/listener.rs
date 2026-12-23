@@ -236,6 +236,7 @@ pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
                     "routes_generation": snapshot.generation,
                     "databases": snapshot.databases.len(),
                     "connections": router.connections.load(Ordering::Relaxed),
+                    "pool_slots_unaccounted": router.pools.all().iter().map(|p| p.unaccounted_slots()).sum::<usize>(),
                 })
                 .to_string();
                 let status = if router.shutting_down() { "503 Service Unavailable" } else { "200 OK" };
