@@ -277,9 +277,11 @@ pub fn valid_name(n: &str) -> bool {
 /// listener's trusted mode may use it.
 pub const PLATFORM_ROLE: &str = "platform";
 
-/// Roles a login (and so a tenant) may use.
+/// Roles a login (and so a tenant) may use: the database's own, a
+/// project's role in a Workspace DB, and that project's preview login.
 fn valid_role(r: &str) -> bool {
-    matches!(r, "app" | "migration" | "readonly") || r.strip_prefix("project_").is_some_and(valid_ref)
+    matches!(r, "app" | "migration" | "readonly")
+        || r.strip_prefix("project_").is_some_and(|p| valid_ref(p) || p.strip_suffix("_preview").is_some_and(valid_ref))
 }
 
 /// Roles the router may log in upstream as: the tenant roles and `platform`.
@@ -703,6 +705,10 @@ mod tests {
         assert!(!valid_ref("k3x9p2m7q4r8t"));
         assert!(!valid_ref("K3X9P2M7Q4R8TZ"));
         assert!(valid_role("project_k3x9p2m7q4r8tz"));
+        assert!(valid_role("project_k3x9p2m7q4r8tz_preview"));
+        assert!(!valid_role("project_k3x9p2m7q4r8tz_preview_preview"));
+        assert!(!valid_role("project__preview"));
+        assert!(!valid_role("project_k3x9p2m7q4r8tz_other"));
         assert!(!valid_role("postgres"));
         assert!(!valid_role("platform"));
         assert!(valid_upstream_role("platform"));
@@ -712,6 +718,10 @@ mod tests {
         assert_eq!(default_mode("s_x", "app"), PoolMode::Session);
         assert_eq!(default_mode("app", "app"), PoolMode::Transaction);
         assert_eq!(default_mode("project_k3x9p2m7q4r8tz", "project_k3x9p2m7q4r8tz"), PoolMode::Transaction);
+        assert_eq!(
+            default_mode("project_k3x9p2m7q4r8tz_preview", "project_k3x9p2m7q4r8tz_preview"),
+            PoolMode::Transaction
+        );
     }
 
     #[test]
