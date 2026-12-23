@@ -93,10 +93,19 @@ pub async fn run(args: &Args) -> bool {
         // The cgroup goes with a container that dies: its peak is sampled meanwhile.
         // The largest anon and sock seen, and the peak of a container that dies with its cgroup.
         let seen = Arc::new(std::sync::Mutex::new(Memory::default()));
+        let peak = Arc::new(std::sync::Mutex::new(Peak::default()));
         let sampler = stack.cgroup().map(|dir| {
-            let seen = seen.clone();
+            let (seen, peak) = (seen.clone(), peak.clone());
             tokio::spawn(async move {
                 while let Some(m) = Memory::of(&dir) {
+                    {
+                        let tcp = tcp_mem_pages();
+                        let mut p = peak.lock().unwrap();
+                        p.tcp_pages_most = p.tcp_pages_most.max(tcp);
+                        if m.current > p.current {
+                            (p.current, p.at, p.tcp_pages) = (m.current, Some(Instant::now()), tcp);
+                        }
+                    }
                     {
                         let mut s = seen.lock().unwrap();
                         *s = Memory {
@@ -131,6 +140,7 @@ pub async fn run(args: &Args) -> bool {
             "unanswered" => held::unanswered(addr, tenants[0].clone(), started + seconds).await,
             "left" => held::left_behind(addr, tenants.clone(), started + seconds).await,
             "stalled" => held::stalled(addr, tenants[..4].to_vec(), started + seconds).await,
+            "select-speed" => held::select_speed(addr, tenants[0].clone()).await,
             other => {
                 eprintln!("unknown scenario {other}");
                 passed = false;
@@ -152,6 +162,12 @@ pub async fn run(args: &Args) -> bool {
         let note = if alive { note } else { format!("{note} | ended: {}", stack.ended().unwrap_or_default()) };
         let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
         passed &= ok;
+        let peak = *peak.lock().unwrap();
+        let near = peak.at.and_then(|at| probes.p99_near(at)).map_or("-".to_owned(), |p| format!("{p:.0} ms"));
+        let note = format!(
+            "at the peak: machine TCP mem {} pages ({} at most), normal client p99 {near} | {note}",
+            peak.tcp_pages, peak.tcp_pages_most
+        );
         report(&name, ok, &probes, alive, memory, limit_mb, &note);
         stack.stop().await;
     }
@@ -184,6 +200,49 @@ struct Probes {
     ok: u64,
     failed: Vec<String>,
     latencies_ms: Vec<f64>,
+    /// When each of `latencies_ms` was measured.
+    at: Vec<Instant>,
+}
+
+impl Probes {
+    /// The p99 of the probes within 2 s of `when`.
+    fn p99_near(&self, when: Instant) -> Option<f64> {
+        let mut near: Vec<f64> = self
+            .at
+            .iter()
+            .zip(&self.latencies_ms)
+            .filter(|(t, _)| {
+                let (a, b) = (**t, when);
+                a.max(b) - a.min(b) <= Duration::from_secs(2)
+            })
+            .map(|(_, l)| *l)
+            .collect();
+        near.sort_by(f64::total_cmp);
+        (!near.is_empty()).then(|| super::percentile(&near, 0.99))
+    }
+}
+
+/// The `mem` of the TCP line of `/proc/net/sockstat`: the machine's TCP buffers in pages, what
+/// `net.ipv4.tcp_mem` bounds.
+fn tcp_mem_pages() -> u64 {
+    let stat = std::fs::read_to_string("/proc/net/sockstat").unwrap_or_default();
+    let line = stat.lines().find(|l| l.starts_with("TCP:")).unwrap_or_default();
+    let mut words = line.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "mem" {
+            return words.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// When the router's memory was highest, and the machine's TCP memory then and at most.
+#[derive(Clone, Copy, Default)]
+struct Peak {
+    current: u64,
+    at: Option<Instant>,
+    tcp_pages: u64,
+    tcp_pages_most: u64,
 }
 
 /// A normal client of another database, from another address: connects, logs in, `SELECT 1`
@@ -199,6 +258,7 @@ async fn probes(addr: SocketAddr, db: DbSpec, pw: String, large: bool, during: D
             Ok(Ok(())) => {
                 out.ok += 1;
                 out.latencies_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                out.at.push(t);
             }
             Ok(Err(e)) => out.failed.push(format!("after {:.1} s: {e}", t.elapsed().as_secs_f64())),
             Err(_) => out.failed.push(format!("no answer within {} s", PROBE_TIMEOUT.as_secs())),

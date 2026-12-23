@@ -81,6 +81,10 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The base commit (main)
+        run: git worktree add -q ../base origin/main
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Router binary (release, static musl, as shipped)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -90,6 +94,13 @@ jobs:
           outputs: type=local,dest=out
           cache-from: type=gha,scope=oxarium-router
           cache-to: type=gha,scope=oxarium-router,mode=max
+      - name: Router binary of main
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ../base
+          platforms: linux/amd64
+          outputs: type=local,dest=out-base
+          cache-from: type=gha,scope=oxarium-router
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -110,3 +121,20 @@ jobs:
           target/release/devstack attack --router-bin out/oxarium-router --memory-mb 128 --kernel-mb 91 --seconds 30 | tee attack.txt || status=$?
           { echo '```'; grep '^attack\|^  ' attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: One 64 MiB SELECT, main and the head, at 0 and 1 ms between the router and Postgres
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          export UID_GID="$(id -u):$(id -g)"
+          for delay in 0 1; do
+            # The router reaches Postgres on the default bridge: delay what goes to it.
+            [ "$delay" -gt 0 ] && sudo tc qdisc add dev docker0 root netem delay "${delay}ms"
+            for side in base head; do
+              bin=out/oxarium-router
+              [ "$side" = base ] && bin=out-base/oxarium-router
+              target/release/devstack attack --router-bin "$bin" --memory-mb 128 --kernel-mb 91 --scenario select-speed --seconds 5 \
+                | grep '^attack' | sed "s/^/$side, $delay ms: /" | tee -a select.txt
+            done
+            sudo tc qdisc del dev docker0 root 2>/dev/null || true
+          done
+          { echo '```'; cat select.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

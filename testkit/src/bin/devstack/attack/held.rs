@@ -13,7 +13,9 @@
 //! - `waiting`: 1 600 connections with a 60 KiB `Query` waiting for a server;
 //! - `unanswered`: 1 600 connections that do not read a 60 KiB answer;
 //! - `left`: 40 000 definitions prepared and left, in five databases one after the other;
-//! - `stalled`: 64 connections from two addresses read 16 MiB of a large answer and stop.
+//! - `stalled`: 64 connections from two addresses read 16 MiB of a large answer and stop;
+//! - `select-speed`: how long one 64 MiB `SELECT` through the router takes (no attack; run it
+//!   with `tc netem` between the router and Postgres for a round trip).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -432,4 +434,35 @@ pub async fn stalled(addr: SocketAddr, tenants: Vec<Arc<Tenant>>, end: Instant) 
     })
     .await;
     format!("64 connections read 16 MiB of a 64 MiB answer and stop: {}", tally.line())
+}
+
+/// One 64 MiB `SELECT` through the router, read as fast as the client can.
+pub async fn select_speed(addr: SocketAddr, t: Arc<Tenant>) -> String {
+    let round = async {
+        let mut s = session_from(super::CLIENT, addr, &t).await?;
+        let started = Instant::now();
+        s.write_all(&pgraw::message(b'Q', b"SELECT repeat('x', 1048576) FROM generate_series(1, 64)\0"))
+            .await
+            .map_err(|e| format!("write: {}", e.kind()))?;
+        let mut bytes = 0usize;
+        loop {
+            let (tag, body) = pgraw::read_message(&mut s).await?;
+            bytes += 5 + body.len();
+            match tag {
+                b'Z' => break,
+                b'E' => return Err(pgraw::error_code(&body)),
+                _ => {}
+            }
+        }
+        Ok((bytes, started.elapsed().as_secs_f64()))
+    };
+    match tokio::time::timeout(Duration::from_secs(120), round).await {
+        Ok(Ok((bytes, secs))) => format!(
+            "64 MiB SELECT through the router: {:.1} MB in {secs:.2} s, {:.1} MB/s",
+            bytes as f64 / 1e6,
+            bytes as f64 / 1e6 / secs
+        ),
+        Ok(Err(e)) => format!("64 MiB SELECT through the router failed: {e}"),
+        Err(_) => "64 MiB SELECT through the router: no end within 120 s".to_owned(),
+    }
 }
