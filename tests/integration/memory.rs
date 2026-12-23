@@ -138,7 +138,9 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
 pub async fn statement_names_are_cut_where_postgres_cuts_them(env: Arc<Env>) -> TestResult {
     let (db, _) = env.database(2);
     let (mut session_db, _) = env.database(2);
-    session_db.mode = "session";
+    for login in &mut session_db.logins {
+        login.mode = "session";
+    }
     env.cp.add(db.clone());
     env.cp.add(session_db.clone());
     let h = env.router(&[]).await?;

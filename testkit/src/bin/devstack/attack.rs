@@ -107,7 +107,8 @@ pub async fn run(args: &Args) -> bool {
                             sock: s.sock.max(m.sock),
                         };
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // Every 20 ms: a router killed by its socket buffers dies within a second.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
         });
