@@ -1,0 +1,75 @@
+# Benchmarks of two commits on the same runner, the release binary of each built as shipped
+# (Dockerfile): pgbench -S through the router (simple, prepared, extended) and 5 000 idle
+# clients, base and head alternately. Push to bench/<topic>; BASE is the commit to compare with.
+# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+name: bench
+
+on:
+  push:
+    branches: ["bench/**"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "ref to compare with"
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The base commit
+        run: |
+          set -euo pipefail
+          base="${{ inputs.base }}"
+          git worktree add -q ../base "origin/${base:-main}"
+          echo "BASE=$(git -C ../base rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Router binary of the head
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=local,dest=out/head
+          cache-from: type=gha,scope=oxarium-router
+          cache-to: type=gha,scope=oxarium-router,mode=max
+      - name: Router binary of the base
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ../base
+          platforms: linux/amd64
+          outputs: type=local,dest=out/base
+          cache-from: type=gha,scope=oxarium-router
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: attack
+      - name: devstack (of the head)
+        run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
+      - name: Base and head, alternately
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          for round in 1 2; do
+            for side in base head; do
+              echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
+              target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
+                --seconds 15 --clients 10 --rounds 1 | tee -a bench.txt
+              target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
+            done
+          done
+          { echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

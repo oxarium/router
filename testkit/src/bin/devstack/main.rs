@@ -594,8 +594,14 @@ async fn idle(args: &Args) {
         tasks.push(tokio::spawn(async move {
             let permit = sem.acquire_owned().await.unwrap();
             let mut c = tokio_postgres::Config::new();
-            c.host("127.0.0.1").port(port).user(format!("app.{}", db.db_ref)).password(pw).dbname("main");
-            let (client, conn) = c.connect(NoTls).await.unwrap();
+            c.user(format!("app.{}", db.db_ref)).password(pw).dbname("main");
+            // From 200 addresses, as many instances would: one address gets a quarter of the
+            // router's connections.
+            let from = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 2, (i % 200) as u8 + 1));
+            let socket = oxarium_router_testkit::pgraw::connect_from(from, SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .unwrap();
+            let (client, conn) = c.connect_raw(socket, NoTls).await.unwrap();
             tokio::spawn(async move {
                 let _ = conn.await;
             });
