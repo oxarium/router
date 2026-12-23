@@ -75,15 +75,16 @@ jobs:
               target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
             done
           done
-      - name: Pool size with 600 clients (the head)
+      - name: Pool size, Postgres on 2 CPUs (the head)
         run: |
           set -euo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
+          # Postgres on CPUs 0-1, pgbench and the router on 2-3.
           for round in 1 2 3; do
             for size in 5 15 30; do
-              target/release/devstack pgbench --router-bin out/head/oxarium-router --out "bench/out/pool-$size-$round" \
-                --seconds 10 --clients 600 --pool-size "$size" --direct 0 \
+              taskset -c 2,3 target/release/devstack pgbench --router-bin out/head/oxarium-router --out "bench/out/pool-$size-$round" \
+                --seconds 10 --clients 60,600 --pool-size "$size" --direct 0 --jobs 2 --pg-cpus 0,1 --bench-cpus 2,3 \
                 | sed "s/^bench router /bench pool-$size /" | grep '^bench' | grep -v ' connect ' | tee -a bench.txt
             done
           done
@@ -95,12 +96,13 @@ jobs:
           runs = collections.defaultdict(list)
           for line in open("bench.txt"):
               f = line.split()
-              if len(f) == 11 and f[0] == "bench":
+              if len(f) == 13 and f[0] == "bench":
                   runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
-          print(f"{'target':<8} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7}  runs")
+          print(f"{'target':<8} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7} {'pgbench':>7} {'pg':>5}  runs")
           for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), k[0])):
               cols = list(zip(*runs[key]))
               m = [statistics.median(c) for c in cols]
-              print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f}  {len(cols[0])}")
+              print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f} {m[6]:>7.2f} {m[7]:>5.2f}  {len(cols[0])}")
+          print("pgbench, pg: CPUs busy during the run (pgbench and the router share CPUs 2-3 in the pool runs)")
           PY
           { echo '```'; cat medians.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

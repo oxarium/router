@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -436,6 +436,11 @@ struct BenchResult {
     failed: u64,
     /// Router CPU per transaction (router runs only).
     router_cpu_us: f64,
+    /// CPUs pgbench itself kept busy (its container's CPU time over the run's time): near its
+    /// share of the machine, pgbench is what limits the number.
+    pgbench_cores: f64,
+    /// CPUs Postgres kept busy during the run.
+    pg_cores: f64,
 }
 
 /// Runs pgbench in the Postgres image on the host network; per-transaction
@@ -447,6 +452,7 @@ async fn run_pgbench(
     extra: &[&str],
     seconds: u32,
     clients: u32,
+    opts: &BenchOpts,
 ) -> BenchResult {
     let dir = out.join(label);
     let _ = std::fs::remove_dir_all(&dir);
@@ -456,20 +462,16 @@ async fn run_pgbench(
     let user = format!("{}:{}", host_uid(), host_gid());
     let t = seconds.to_string();
     let c = clients.to_string();
-    let mut a = vec![
-        "run",
-        "--rm",
-        "--name",
-        &name,
-        "--network",
-        "host",
-        "--user",
-        &user,
-        "-v",
-        &mount,
-        "-w",
-        "/out",
+    let mut a = vec!["run", "--rm", "--name", &name, "--network", "host", "--user", &user, "-v", &mount, "-w", "/out"];
+    if let Some(cpus) = &opts.bench_cpus {
+        a.extend(["--cpuset-cpus", cpus]);
+    }
+    // Its own CPU time from its container's cgroup, printed after the run.
+    a.extend([
         PG_IMAGE,
+        "sh",
+        "-c",
+        "pgbench \"$@\"; s=$?; grep usage_usec /sys/fs/cgroup/cpu.stat; exit $s",
         "pgbench",
         "-n",
         "-T",
@@ -477,13 +479,21 @@ async fn run_pgbench(
         "-c",
         &c,
         "-j",
-        "4",
+        &opts.jobs,
         "-l",
         "--log-prefix=/out/tx",
-    ];
+    ]);
     a.extend_from_slice(extra);
     a.push(conn);
+    let pg_before = opts.pg_cpu_us().await;
+    let started = Instant::now();
     let output = docker::docker(&a).await.unwrap_or_else(|e| panic!("pgbench {label}: {e}"));
+    let wall_us = started.elapsed().as_micros().max(1) as f64;
+    let pg_cores = opts.pg_cpu_us().await.saturating_sub(pg_before) as f64 / wall_us;
+    let pgbench_cores = output
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<f64>().ok())
+        .map_or(0.0, |us| us / wall_us);
     std::fs::write(dir.join("pgbench.txt"), &output).unwrap();
     let tps = output
         .lines()
@@ -513,6 +523,28 @@ async fn run_pgbench(
         p99_ms: percentile(&lat, 0.99),
         failed,
         router_cpu_us: 0.0,
+        pgbench_cores,
+        pg_cores,
+    }
+}
+
+/// Where pgbench and Postgres run, and pgbench's threads.
+struct BenchOpts {
+    jobs: String,
+    /// `--bench-cpus`: pgbench's CPUs (`docker run --cpuset-cpus`).
+    bench_cpus: Option<String>,
+    /// The Postgres container, for its CPU time.
+    pg: String,
+}
+
+impl BenchOpts {
+    /// Postgres's CPU time so far (its container's `cpu.stat`), in µs.
+    async fn pg_cpu_us(&self) -> u64 {
+        docker::docker(&["exec", &self.pg, "grep", "usage_usec", "/sys/fs/cgroup/cpu.stat"])
+            .await
+            .ok()
+            .and_then(|o| o.split_whitespace().nth(1)?.parse().ok())
+            .unwrap_or(0)
     }
 }
 
@@ -528,7 +560,8 @@ fn host_gid() -> String {
 /// (TPC-B-like) script, `-M simple` and `-M prepared`, for each of `--clients` (a list), and new
 /// connections (`-C`, 10 clients). One run of each; the workflow alternates commits and takes
 /// medians. Every result is one `bench` line: target, script, mode, clients, tps, p50, p95, p99
-/// (ms), failed, router CPU per transaction (µs). `--direct 0` leaves the direct runs out.
+/// (ms), failed, router CPU per transaction (µs), CPUs busy with pgbench, CPUs busy with Postgres.
+/// `--direct 0` leaves the direct runs out; `--pg-cpus`, `--bench-cpus` and `--jobs` place them.
 async fn pgbench(args: &Args) {
     let seconds = args.get("seconds", 10u32);
     let clients: Vec<u32> = args
@@ -545,6 +578,15 @@ async fn pgbench(args: &Args) {
     let most = clients.iter().copied().max().unwrap_or(10);
     let max_connections = format!("max_connections={}", most + 100);
     let stack = Stack::start(args, &["-c", &max_connections, "-c", "shared_buffers=128MB"]).await;
+    // `--pg-cpus`: Postgres on these CPUs only, to size a pool for a machine of that many.
+    if let Some(cpus) = args.string("pg-cpus") {
+        docker::docker(&["update", "--cpuset-cpus", &cpus, &stack.pg.name]).await.unwrap();
+    }
+    let opts = BenchOpts {
+        jobs: args.get("jobs", 4u32).to_string(),
+        bench_cpus: args.string("bench-cpus"),
+        pg: stack.pg.name.clone(),
+    };
     let (mut db, pw) = stack.database(args.get("pool-size", 5));
     // The router's caps are under test here, not a database's number of clients.
     db.max_clients = most + 100;
@@ -578,7 +620,13 @@ async fn pgbench(args: &Args) {
         )
         .await
         .unwrap();
-    println!("pgbench, {seconds} s per run, -j 4, scale 10, pool size {}, transaction mode", db.pool_size);
+    println!(
+        "pgbench, {seconds} s per run, -j {}, scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
+        opts.jobs,
+        db.pool_size,
+        args.string("pg-cpus").unwrap_or_else(|| "all".into()),
+        opts.bench_cpus.as_deref().unwrap_or("all")
+    );
     let mut runs: Vec<(&str, Vec<&str>, u32)> = Vec::new();
     for &c in &clients {
         for (script, flags) in [("select", vec!["-S"]), ("tpcb", vec![])] {
@@ -594,11 +642,11 @@ async fn pgbench(args: &Args) {
         let mode = extra.iter().skip_while(|a| **a != "-M").nth(1).copied().unwrap_or("simple");
         let label = format!("{script}-{mode}-{c}");
         if with_direct {
-            let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c).await;
+            let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, &opts).await;
             print_bench("direct", script, mode, *c, &d);
         }
         let ticks = stack.cpu_ticks();
-        let mut rt = run_pgbench(&out, &format!("router-{label}"), &routed, extra, seconds, *c).await;
+        let mut rt = run_pgbench(&out, &format!("router-{label}"), &routed, extra, seconds, *c, &opts).await;
         // Router CPU (user + system, 10 ms ticks) per transaction.
         let transactions = rt.tps * f64::from(seconds);
         if transactions > 0.0 {
@@ -612,8 +660,8 @@ async fn pgbench(args: &Args) {
 
 fn print_bench(target: &str, script: &str, mode: &str, clients: u32, r: &BenchResult) {
     println!(
-        "bench {target} {script} {mode} {clients} {:.0} {:.3} {:.3} {:.3} {} {:.1}",
-        r.tps, r.p50_ms, r.p95_ms, r.p99_ms, r.failed, r.router_cpu_us
+        "bench {target} {script} {mode} {clients} {:.0} {:.3} {:.3} {:.3} {} {:.1} {:.2} {:.2}",
+        r.tps, r.p50_ms, r.p95_ms, r.p99_ms, r.failed, r.router_cpu_us, r.pgbench_cores, r.pg_cores
     );
 }
 
