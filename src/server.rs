@@ -171,7 +171,7 @@ pub async fn connect(
     connect_timeout: Duration,
     startup_timeout: Duration,
 ) -> Result<ServerConn, ConnectError> {
-    let stream = match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+    let stream = match tokio::time::timeout(connect_timeout, crate::sockopt::connect_server(addr)).await {
         Err(_) => return Err(ConnectError::Unreachable(std::io::ErrorKind::TimedOut.into())),
         Ok(Err(e)) if is_unreachable(&e) => return Err(ConnectError::Unreachable(e)),
         Ok(Err(e)) => return Err(ConnectError::Io(e)),
