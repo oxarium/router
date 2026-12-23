@@ -34,6 +34,9 @@ pub enum ConnectError {
     Server(ErrorFields),
     /// Upstream authentication failed or used a method the router refuses.
     Auth(&'static str),
+    /// Postgres refused the role's key (`28P01`, `28000`): during a rotation it may not have the
+    /// new verifier yet, or no longer the old one.
+    Refused,
     Protocol(&'static str),
     Io(std::io::Error),
     Timeout,
@@ -46,6 +49,7 @@ impl fmt::Display for ConnectError {
             Self::Starting => f.write_str("upstream is starting up"),
             Self::Server(e) => write!(f, "upstream error {}", e.code),
             Self::Auth(m) => write!(f, "upstream authentication failed: {m}"),
+            Self::Refused => f.write_str("upstream refused the role's credentials"),
             Self::Protocol(m) => write!(f, "upstream protocol error: {m}"),
             Self::Io(e) => write!(f, "upstream I/O error: {e}"),
             Self::Timeout => f.write_str("upstream startup timed out"),
@@ -267,7 +271,7 @@ async fn startup(
                 let fields = backend::parse_error(&body).map_err(|e| ConnectError::Protocol(e.0))?;
                 return Err(match fields.code.as_str() {
                     "57P03" => ConnectError::Starting,
-                    "28P01" | "28000" => ConnectError::Auth("upstream refused the role's credentials"),
+                    "28P01" | "28000" => ConnectError::Refused,
                     _ => ConnectError::Server(fields),
                 });
             }

@@ -85,10 +85,26 @@ pub struct WakeTarget {
 }
 
 /// Upstream credentials of one role: its ClientKey (and, if the control
-/// plane provides it, its ServerKey to authenticate the server).
+/// plane provides it, its ServerKey to authenticate the server). During a
+/// rotation also the old ones, for a Postgres that has not got the new
+/// verifier yet (database.md "During a rotation").
 pub struct RoleCreds {
     pub client_key: Key,
     pub server_key: Option<Key>,
+    pub previous: Option<Box<RoleCreds>>,
+}
+
+/// A login's old keys during a rotation, accepted until `until`.
+pub struct PreviousVerifier {
+    pub stored_key: Key,
+    pub server_key: Key,
+    pub until: SystemTime,
+}
+
+impl std::fmt::Debug for PreviousVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviousVerifier").field("until", &self.until).finish_non_exhaustive()
+    }
 }
 
 /// A login clients may use: `<user>.<ref>`.
@@ -99,6 +115,7 @@ pub struct Login {
     pub mode: PoolMode,
     pub verifier: Verifier,
     pub expires_at: Option<SystemTime>,
+    pub previous: Option<PreviousVerifier>,
 }
 
 impl Login {
@@ -108,6 +125,19 @@ impl Login {
 
     pub fn expired(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|t| t <= now)
+    }
+
+    /// The old keys while they are accepted.
+    pub fn living_previous(&self, now: SystemTime) -> Option<&PreviousVerifier> {
+        self.previous.as_ref().filter(|p| p.until > now)
+    }
+
+    /// Whether a connection that logged in with `stored_key` may stay: the current keys, or old
+    /// ones that have not ended.
+    pub fn accepts(&self, stored_key: &[u8; crate::scram::KEY_LEN], now: SystemTime) -> bool {
+        use subtle::ConstantTimeEq;
+        bool::from(stored_key.ct_eq(self.verifier.stored_key.as_ref()))
+            || self.living_previous(now).is_some_and(|p| bool::from(stored_key.ct_eq(p.stored_key.as_ref())))
     }
 }
 
@@ -153,9 +183,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The earliest `expires_at` of any login, for the expiry timer.
+    /// The earliest `expires_at` of any login, or end of its old keys, for the expiry timer.
     pub fn next_expiry(&self) -> Option<SystemTime> {
-        self.databases.values().flat_map(|d| d.logins.values()).filter_map(|l| l.expires_at).min()
+        self.databases
+            .values()
+            .flat_map(|d| d.logins.values())
+            .flat_map(|l| [l.expires_at, l.previous.as_ref().map(|p| p.until)])
+            .flatten()
+            .min()
     }
 }
 
@@ -220,6 +255,15 @@ struct RawRole {
     client_key: Zeroizing<String>,
     #[serde(default)]
     server_key: Option<Zeroizing<String>>,
+    #[serde(default)]
+    previous: Option<RawPreviousRole>,
+}
+
+#[derive(Deserialize)]
+struct RawPreviousRole {
+    client_key: Zeroizing<String>,
+    #[serde(default)]
+    server_key: Option<Zeroizing<String>>,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +283,21 @@ struct RawScram {
     salt: String,
     stored_key: Zeroizing<String>,
     server_key: Zeroizing<String>,
+    #[serde(default)]
+    previous: Option<RawPreviousScram>,
+}
+
+#[derive(Deserialize)]
+struct RawPreviousScram {
+    stored_key: Zeroizing<String>,
+    server_key: Zeroizing<String>,
+    until: String,
+}
+
+fn parse_time(field: &str, t: &str) -> Result<SystemTime, RouteError> {
+    let t = time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| err(format!("{field}: invalid RFC 3339 time")))?;
+    Ok(SystemTime::from(t))
 }
 
 /// Why a snapshot (or one database in it) was refused.
@@ -354,7 +413,15 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         }
         let client_key = decode_key("client_key", &r.client_key)?;
         let server_key = r.server_key.as_deref().map(|k| decode_key("server_key", k)).transpose()?;
-        roles.insert(name, RoleCreds { client_key, server_key });
+        let previous = match r.previous {
+            None => None,
+            Some(p) => Some(Box::new(RoleCreds {
+                client_key: decode_key("previous.client_key", &p.client_key)?,
+                server_key: p.server_key.as_deref().map(|k| decode_key("previous.server_key", k)).transpose()?,
+                previous: None,
+            })),
+        };
+        roles.insert(name, RoleCreds { client_key, server_key, previous });
     }
     let mut logins = HashMap::with_capacity(raw.logins.len());
     for l in raw.logins {
@@ -381,15 +448,16 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
             stored_key: decode_key("stored_key", &l.scram.stored_key)?,
             server_key: decode_key("server_key", &l.scram.server_key)?,
         };
-        let expires_at = match l.expires_at {
+        let expires_at = l.expires_at.as_deref().map(|t| parse_time("expires_at", t)).transpose()?;
+        let previous = match l.scram.previous {
             None => None,
-            Some(t) => {
-                let t = time::OffsetDateTime::parse(&t, &time::format_description::well_known::Rfc3339)
-                    .map_err(|_| err("expires_at: invalid RFC 3339 time"))?;
-                Some(SystemTime::from(t))
-            }
+            Some(p) => Some(PreviousVerifier {
+                stored_key: decode_key("previous.stored_key", &p.stored_key)?,
+                server_key: decode_key("previous.server_key", &p.server_key)?,
+                until: parse_time("previous.until", &p.until)?,
+            }),
         };
-        let login = Login { user: l.user.clone(), role: l.role, mode, verifier, expires_at };
+        let login = Login { user: l.user.clone(), role: l.role, mode, verifier, expires_at, previous };
         logins.insert(l.user, Arc::new(login));
     }
     let traffic = match raw.traffic.as_ref().filter(|v| !v.is_null()).map(crate::traffic::parse) {
@@ -625,6 +693,41 @@ mod tests {
             restoring.platform_size, DEFAULT_PLATFORM as usize,
             "an older control plane sends no platform share"
         );
+    }
+
+    #[test]
+    fn a_rotation_carries_the_old_keys_until_their_end() {
+        let body = serde_json::json!({
+            "generation": 2,
+            "databases": [{
+                "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                "pool": { "size": 5, "max_clients": 200 },
+                "roles": { "app": { "client_key": key_b64(1),
+                                    "previous": { "client_key": key_b64(8), "until": "2999-01-01T00:00:00Z" } } },
+                "logins": [{ "user": "app", "role": "app",
+                    "scram": { "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                               "stored_key": key_b64(4), "server_key": key_b64(5),
+                               "previous": { "stored_key": key_b64(9), "server_key": key_b64(10),
+                                             "until": "2999-01-01T00:00:00Z" } } }]
+            }]
+        });
+        let (snap, skipped) = parse_snapshot(body.to_string().as_bytes()).unwrap();
+        assert!(skipped.is_empty());
+        let db = &snap.databases["k3x9p2m7q4r8tz"];
+        assert_eq!(*db.roles["app"].previous.as_ref().unwrap().client_key, [8u8; 32]);
+        let app = &db.logins["app"];
+        let now = SystemTime::now();
+        assert!(app.accepts(&[4u8; 32], now), "the new password");
+        assert!(app.accepts(&[9u8; 32], now), "the old one until its end");
+        assert!(!app.accepts(&[7u8; 32], now));
+        let until = app.previous.as_ref().unwrap().until;
+        assert!(!app.accepts(&[9u8; 32], until), "not at its end");
+        assert!(app.accepts(&[4u8; 32], until));
+        assert_eq!(snap.next_expiry(), Some(until), "the expiry timer wakes at the end");
+        // A previous with a bad key or time refuses the database, as any bad key.
+        let bad = body.to_string().replace("2999-01-01T00:00:00Z", "soon");
+        let (snap, skipped) = parse_snapshot(bad.as_bytes()).unwrap();
+        assert!(snap.databases.is_empty() && skipped.len() == 1);
     }
 
     #[test]

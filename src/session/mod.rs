@@ -56,6 +56,9 @@ struct End;
 struct LoggedIn {
     route: Arc<DbRoute>,
     login: Option<Arc<Login>>,
+    /// The `StoredKey` the client proved (a login's current keys or, during a rotation, its old
+    /// ones): the connection ends when these leave the routes.
+    stored_key: Option<scram::Key>,
     role: Arc<str>,
     mode: PoolMode,
     startup: Startup,
@@ -219,7 +222,14 @@ async fn handshake<C: ClientIo>(
             return Err(End);
         }
         backend::put_auth_ok(out);
-        return Ok(LoggedIn { route, login: None, role: role.as_str().into(), mode: PoolMode::Session, startup });
+        return Ok(LoggedIn {
+            route,
+            login: None,
+            stored_key: None,
+            role: role.as_str().into(),
+            mode: PoolMode::Session,
+            startup,
+        });
     }
 
     let database = startup.get("database").unwrap_or(&user);
@@ -256,6 +266,12 @@ async fn handshake<C: ClientIo>(
             (&fake_verifier, true)
         }
     };
+    // During a rotation the old password is accepted in the same exchange until its end; the
+    // router reads the clock itself (database.md "During a rotation").
+    let previous = found
+        .as_ref()
+        .and_then(|(_, l)| l.living_previous(now))
+        .map(|p| scram::PreviousKeys { stored_key: &p.stored_key, server_key: &p.server_key });
 
     backend::put_auth_sasl(out);
     if flush(io, out).await.is_err() {
@@ -285,8 +301,8 @@ async fn handshake<C: ClientIo>(
         return Err(End);
     }
     let last = read_auth(io, cin, out).await?;
-    match scram::server_final(&exchange, verifier, fake, &last) {
-        Ok(server_final) => {
+    match scram::server_final_with(&exchange, verifier, previous, fake, &last) {
+        Ok((server_final, stored_key)) => {
             let Some((route, login)) = found else {
                 // Unreachable: a fake verifier never succeeds.
                 fatal(io, out, "28P01", "password authentication failed").await;
@@ -296,7 +312,7 @@ async fn handshake<C: ClientIo>(
             backend::put_auth_ok(out);
             let role: Arc<str> = login.role.as_str().into();
             let mode = login.mode;
-            Ok(LoggedIn { route, login: Some(login), role, mode, startup })
+            Ok(LoggedIn { route, login: Some(login), stored_key: Some(stored_key), role, mode, startup })
         }
         Err(scram::ScramError::InvalidProof) => {
             if let Some(pool) = found.as_ref().and_then(|(r, _)| router.pools.get_or_create(router, &r.db_ref)) {
@@ -525,7 +541,7 @@ async fn setup<C: ClientIo>(
                 return None;
             }
         };
-    let LoggedIn { route, login, role, mode, startup } = logged;
+    let LoggedIn { route, login, stored_key, role, mode, startup } = logged;
     let Some(pool) = router.pools.get_or_create(&router, &route.db_ref) else {
         fatal(&mut io, &mut out, "57P03", "the database is starting or unavailable, retry shortly").await;
         return None;
@@ -549,7 +565,7 @@ async fn setup<C: ClientIo>(
     };
     let ctl = Arc::new(SessionCtl::default());
     let session_id = router.next_session_id();
-    pool.register_session(session_id, login.clone(), mode, ctl.clone());
+    pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
     let registered = Registered { pool: pool.clone(), id: session_id };
     let cancel = router.cancels.register();
     let label = login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");

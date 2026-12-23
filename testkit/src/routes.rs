@@ -100,6 +100,14 @@ pub struct DbSpec {
     pub role_server_keys: bool,
     /// The `traffic` block (database.md "Traffic control").
     pub traffic: Option<Value>,
+    /// During a rotation: a role's old keys (`roles.*.previous`) and until when.
+    pub previous_roles: Vec<(String, Keys, time::OffsetDateTime)>,
+    /// During a rotation: a login's old keys (`logins[].scram.previous`) and until when.
+    pub previous_logins: Vec<(String, Keys, time::OffsetDateTime)>,
+}
+
+fn rfc3339(t: time::OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339).unwrap()
 }
 
 impl DbSpec {
@@ -110,18 +118,32 @@ impl DbSpec {
             if self.role_server_keys {
                 r["server_key"] = json!(BASE64.encode(&k.server_key));
             }
+            if let Some((_, old, until)) = self.previous_roles.iter().find(|(n, _, _)| n == name) {
+                r["previous"] = json!({ "client_key": BASE64.encode(&old.client_key), "until": rfc3339(*until) });
+                if self.role_server_keys {
+                    r["previous"]["server_key"] = json!(BASE64.encode(&old.server_key));
+                }
+            }
             roles.insert(name.clone(), r);
         }
         let logins: Vec<Value> = self
             .logins
             .iter()
             .map(|l| {
+                let mut scram = l.keys.scram_json();
+                if let Some((_, old, until)) = self.previous_logins.iter().find(|(u, _, _)| *u == l.user) {
+                    scram["previous"] = json!({
+                        "stored_key": BASE64.encode(&old.stored_key),
+                        "server_key": BASE64.encode(&old.server_key),
+                        "until": rfc3339(*until),
+                    });
+                }
                 json!({
                     "user": l.user,
                     "role": l.role,
                     "mode": l.mode,
-                    "scram": l.keys.scram_json(),
-                    "expires_at": l.expires_at.map(|t| t.format(&time::format_description::well_known::Rfc3339).unwrap()),
+                    "scram": scram,
+                    "expires_at": l.expires_at.map(rfc3339),
                 })
             })
             .collect();

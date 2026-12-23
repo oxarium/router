@@ -116,14 +116,15 @@ impl Router {
         }
     }
 
-    /// Ends sessions of `s_…` logins when they expire.
+    /// Ends sessions of `s_…` logins when they expire, and connections opened with a rotated
+    /// password when its old keys end.
     pub async fn run_expiry(self: Arc<Self>) {
         let mut rx = self.routes.subscribe();
         loop {
             let now = SystemTime::now();
             let n = self.pools.expire_sessions(now);
             if n > 0 {
-                tracing::info!(sessions_ended = n, "session logins expired");
+                tracing::info!(sessions_ended = n, "session logins expired or old passwords ended");
             }
             // Sleep until the next future expiry (or a routes change).
             let wait = self
@@ -143,7 +144,8 @@ impl Router {
             .databases
             .values()
             .flat_map(|d| d.logins.values())
-            .filter_map(|l| l.expires_at)
+            .flat_map(|l| [l.expires_at, l.previous.as_ref().map(|p| p.until)])
+            .flatten()
             .filter(|t| *t > now)
             .min()
             .map(|t| t + Duration::from_millis(5))

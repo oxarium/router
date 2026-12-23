@@ -81,6 +81,10 @@ const PLATFORM_WAIT: Duration = Duration::from_secs(2);
 /// during a router rollout.
 const SESSION_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a client waits for new routes when Postgres refuses the role's key and the routes
+/// have no old one to try (database.md "During a rotation").
+const KEYS_HOLD: Duration = Duration::from_secs(5);
+
 /// Why a session was ended by the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -90,6 +94,7 @@ pub enum KillReason {
     DatabaseRemoved = 3,
     UpstreamChanged = 4,
     Shutdown = 5,
+    PasswordRotated = 6,
 }
 
 impl KillReason {
@@ -100,6 +105,7 @@ impl KillReason {
             3 => Some(Self::DatabaseRemoved),
             4 => Some(Self::UpstreamChanged),
             5 => Some(Self::Shutdown),
+            6 => Some(Self::PasswordRotated),
             _ => None,
         }
     }
@@ -112,6 +118,7 @@ impl KillReason {
             Self::DatabaseRemoved => ("57P01", "terminating connection because the database was removed"),
             Self::UpstreamChanged => ("57P01", "terminating connection because the database moved; reconnect"),
             Self::Shutdown => ("57P01", "terminating connection because the router is shutting down"),
+            Self::PasswordRotated => ("57P01", "terminating connection because its password was rotated"),
         }
     }
 }
@@ -147,8 +154,25 @@ impl SessionCtl {
 
 struct SessionEntry {
     login: Option<Arc<Login>>,
+    /// The `StoredKey` the client logged in with (none for trusted sessions).
+    stored_key: Option<crate::scram::Key>,
     mode: PoolMode,
     ctl: Arc<SessionCtl>,
+}
+
+/// Whether a session logged in with keys its login no longer accepts at `now` in `route`: a
+/// rotation's old password after its end, or when the old keys left the routes. Session logins
+/// (`s_…`) and trusted sessions (`platform`, the console) are not ended by it; a login that went
+/// away is [`KillReason::LoginRemoved`]'s.
+fn rotated(s: &SessionEntry, route: &DbRoute, now: SystemTime) -> bool {
+    let (Some(login), Some(stored_key)) = (s.login.as_ref(), s.stored_key.as_ref()) else { return false };
+    if login.is_session_login() {
+        return false;
+    }
+    match route.logins.get(&login.user) {
+        Some(current) if current.role == login.role => !current.accepts(stored_key, now),
+        _ => false,
+    }
 }
 
 /// Why a server connection could not be had.
@@ -342,8 +366,16 @@ impl DbPool {
 
     // ---- sessions ----------------------------------------------------------
 
-    pub fn register_session(&self, id: u64, login: Option<Arc<Login>>, mode: PoolMode, ctl: Arc<SessionCtl>) {
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(id, SessionEntry { login, mode, ctl });
+    pub fn register_session(
+        &self,
+        id: u64,
+        login: Option<Arc<Login>>,
+        stored_key: Option<crate::scram::Key>,
+        mode: PoolMode,
+        ctl: Arc<SessionCtl>,
+    ) {
+        let entry = SessionEntry { login, stored_key, mode, ctl };
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(id, entry);
     }
 
     pub fn unregister_session(&self, id: u64) {
@@ -362,9 +394,17 @@ impl DbPool {
         n
     }
 
-    /// Ends sessions whose login expired at or before `now`.
+    /// Ends sessions whose login expired at or before `now`, and those opened with a password whose
+    /// old keys ended.
     pub fn expire_sessions(&self, now: SystemTime) -> usize {
-        self.kill_sessions(|s| s.login.as_ref().filter(|l| l.expired(now)).map(|_| KillReason::LoginExpired))
+        let route = self.route();
+        self.kill_sessions(|s| {
+            let login = s.login.as_ref()?;
+            if login.expired(now) {
+                return Some(KillReason::LoginExpired);
+            }
+            rotated(s, &route, now).then_some(KillReason::PasswordRotated)
+        })
     }
 
     // ---- route changes -------------------------------------------------------
@@ -409,6 +449,12 @@ impl DbPool {
         });
         if n > 0 {
             tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "login removed");
+        }
+        // Connections opened with a password that is neither the current one nor a living old one.
+        let now = SystemTime::now();
+        let n = self.kill_sessions(|s| rotated(s, &new, now).then_some(KillReason::PasswordRotated));
+        if n > 0 {
+            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "old password ended");
         }
     }
 
@@ -691,6 +737,11 @@ impl DbPool {
         let mut woke_addr: Option<(String, std::net::SocketAddr)> = None;
         let mut leader = false;
         let mut attempts: u32 = 0;
+        // A refused key during a rotation (database.md "During a rotation"): the old one once, or
+        // new routes once, never a loop that hammers Postgres with a wrong key.
+        let mut use_previous = false;
+        let mut tried_previous = false;
+        let mut held_for_keys = false;
         loop {
             let route = self.route();
             let generation = self.lock().upstream_gen;
@@ -706,9 +757,13 @@ impl DbPool {
                     return Err(AcquireError::Unavailable("database unavailable"));
                 }
             };
-            let Some(creds) = route.roles.get(&**role) else {
+            let Some(current) = route.roles.get(&**role) else {
                 tracing::warn!(db_ref = %self.db_ref, role = %role, "no upstream credentials for the role");
                 return Err(AcquireError::Unavailable("database unavailable"));
+            };
+            let creds = match current.previous.as_deref() {
+                Some(previous) if use_previous => previous,
+                _ => current,
             };
             let addr = woke_addr.as_ref().filter(|(i, _)| *i == up.instance_id).map(|(_, a)| *a).unwrap_or(up.addr);
 
@@ -779,6 +834,19 @@ impl DbPool {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(ConnectError::Server(fields)) => return Err(AcquireError::Upstream(fields)),
+                Err(ConnectError::Refused) if !tried_previous && current.previous.is_some() => {
+                    // Postgres has not got the new verifier yet.
+                    tried_previous = true;
+                    use_previous = true;
+                }
+                Err(ConnectError::Refused) if !held_for_keys => {
+                    // The router has not got the new keys yet: wait for routes, 5 s at most, once.
+                    held_for_keys = true;
+                    use_previous = false;
+                    tracing::info!(db_ref = %self.db_ref, role = %role, "upstream refused the key; waiting for new routes");
+                    let deadline = tokio::time::Instant::now() + KEYS_HOLD;
+                    let _ = wait_change(&mut routes_rx, deadline.min(hold_deadline)).await;
+                }
                 Err(e) => {
                     tracing::warn!(db_ref = %self.db_ref, role = %role, error = %e, "cannot open a server connection");
                     return Err(AcquireError::Unavailable("database unavailable"));

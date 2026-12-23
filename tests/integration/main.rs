@@ -14,6 +14,7 @@ mod control;
 mod harness;
 mod pooling;
 mod robustness;
+mod rotation;
 mod wake;
 
 use std::future::Future;
@@ -62,6 +63,10 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         robustness::upstream_change_ends_session_clients,
         robustness::reports_and_health,
         robustness::traffic_control,
+        rotation::the_old_password_works_until_the_restart_is_through,
+        rotation::an_immediate_rotation_ends_the_old_connections,
+        rotation::the_old_password_ends_on_time_without_the_control_plane,
+        rotation::the_upstream_key_changes_in_either_order,
         control::trusted_console,
         control::relay_tunnel,
         control::refused_client_certificates,

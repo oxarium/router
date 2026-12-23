@@ -88,6 +88,8 @@ impl Env {
             logins,
             role_server_keys: true,
             traffic: None,
+            previous_roles: Vec::new(),
+            previous_logins: Vec::new(),
         };
         (spec, passwords)
     }

@@ -172,6 +172,27 @@ pub fn server_final(
     fake: bool,
     client_final: &[u8],
 ) -> Result<String, ScramError> {
+    server_final_with(ex, verifier, None, fake, client_final).map(|(message, _)| message)
+}
+
+/// The old keys of a login during a rotation: its `StoredKey` and `ServerKey`, with the salt and
+/// iterations of the current ones.
+pub struct PreviousKeys<'a> {
+    pub stored_key: &'a Key,
+    pub server_key: &'a Key,
+}
+
+/// [`server_final`] against the current keys and then `previous` (one exchange: the salt and the
+/// iterations are shared). Returns the server-final message, made with the `ServerKey` of the
+/// keys that matched, and their `StoredKey`. A proof that matches neither fails exactly as with
+/// one verifier.
+pub fn server_final_with(
+    ex: &ServerExchange,
+    verifier: &Verifier,
+    previous: Option<PreviousKeys<'_>>,
+    fake: bool,
+    client_final: &[u8],
+) -> Result<(String, Key), ScramError> {
     let msg = std::str::from_utf8(client_final).map_err(|_| ScramError::Malformed("not UTF-8"))?;
     let proof_at = msg.rfind(",p=").ok_or(ScramError::Malformed("missing proof"))?;
     let without_proof = &msg[..proof_at];
@@ -195,20 +216,33 @@ pub fn server_final(
 
     let auth_message =
         [ex.client_first_bare.as_bytes(), b",", ex.server_first.as_bytes(), b",", without_proof.as_bytes()];
-    let mut signature = hmac_sha256(verifier.stored_key.as_ref(), &auth_message);
+    let current = (&verifier.stored_key, &verifier.server_key);
+    let candidates = std::iter::once(current).chain(previous.map(|p| (p.stored_key, p.server_key)));
+    for (stored_key, server_key) in candidates {
+        if !fake && proof_matches(&proof, stored_key, &auth_message) {
+            let server_signature = hmac_sha256(server_key.as_ref(), &auth_message);
+            return Ok((format!("v={}", BASE64.encode(&server_signature)), stored_key.clone()));
+        }
+    }
+    if fake {
+        // The same work as a real login with a wrong password.
+        let _ = proof_matches(&proof, &verifier.stored_key, &auth_message);
+    }
+    Err(ScramError::InvalidProof)
+}
+
+/// Whether `proof` was made with the `ClientKey` whose hash is `stored_key`.
+fn proof_matches(proof: &[u8; KEY_LEN], stored_key: &Key, auth_message: &[&[u8]]) -> bool {
+    let mut signature = hmac_sha256(stored_key.as_ref(), auth_message);
     let mut client_key = Zeroizing::new([0u8; KEY_LEN]);
     for i in 0..KEY_LEN {
         client_key[i] = proof[i] ^ signature[i];
     }
     signature.zeroize();
     let mut stored = sha256(client_key.as_ref());
-    let matches = stored.ct_eq(verifier.stored_key.as_ref()) & (!fake as u8).ct_eq(&1);
+    let matches = bool::from(stored.ct_eq(stored_key.as_ref()));
     stored.zeroize();
-    if !bool::from(matches) {
-        return Err(ScramError::InvalidProof);
-    }
-    let server_signature = hmac_sha256(verifier.server_key.as_ref(), &auth_message);
-    Ok(format!("v={}", BASE64.encode(&server_signature)))
+    matches
 }
 
 // ---- client side -----------------------------------------------------------
@@ -369,6 +403,35 @@ mod tests {
         assert_eq!(server_final(&ex, &v, false, CLIENT_FINAL.as_bytes()).unwrap(), SERVER_FINAL);
         // The same proof against a fake-flagged verifier fails.
         assert_eq!(server_final(&ex, &v, true, CLIENT_FINAL.as_bytes()), Err(ScramError::InvalidProof));
+    }
+
+    #[test]
+    fn a_rotation_accepts_both_passwords_in_one_exchange() {
+        // The RFC's password "pencil" is now the old one; the new one shares its salt.
+        let (old, _) = rfc_verifier();
+        let salt = BASE64.decode(SALT.as_bytes()).unwrap();
+        let (_, stored, server) = keys("new password", &salt, 4096);
+        let current =
+            Verifier { iterations: 4096, salt, stored_key: Zeroizing::new(stored), server_key: Zeroizing::new(server) };
+        let previous = || Some(PreviousKeys { stored_key: &old.stored_key, server_key: &old.server_key });
+        let (ex, first) = server_first(CLIENT_FIRST.as_bytes(), &current, SERVER_NONCE).unwrap();
+        assert_eq!(first, SERVER_FIRST, "the same salt and iterations: one exchange fits both");
+        // The old password: accepted, signed with the old ServerKey, its StoredKey named.
+        let (message, matched) = server_final_with(&ex, &current, previous(), false, CLIENT_FINAL.as_bytes()).unwrap();
+        assert_eq!(message, SERVER_FINAL);
+        assert_eq!(*matched, *old.stored_key);
+        // Without `previous` (or once it ended) the old password fails as any wrong one.
+        assert_eq!(
+            server_final_with(&ex, &current, None, false, CLIENT_FINAL.as_bytes()),
+            Err(ScramError::InvalidProof)
+        );
+        assert_eq!(
+            server_final_with(&ex, &current, previous(), true, CLIENT_FINAL.as_bytes()),
+            Err(ScramError::InvalidProof)
+        );
+        // A wrong password fails with `previous` too.
+        let bad = CLIENT_FINAL.replace("p=dHzb", "p=dHzc");
+        assert_eq!(server_final_with(&ex, &current, previous(), false, bad.as_bytes()), Err(ScramError::InvalidProof));
     }
 
     #[test]
