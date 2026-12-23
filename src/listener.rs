@@ -139,6 +139,9 @@ pub async fn run_control(router: Arc<Router>, listener: TcpListener) {
     }
 }
 
+/// The most ciphertext a client's TLS session keeps that the socket has not taken.
+pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
+
 async fn control_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
     let Some(identity) = router.identity.current() else {
         tracing::warn!(%peer, "control connection refused: no service identity loaded");
@@ -153,6 +156,8 @@ async fn control_connection(router: Arc<Router>, stream: TcpStream, peer: Socket
                 return None;
             }
         };
+        // rustls keeps up to 64 KiB of ciphertext the socket did not take; 32 KiB is enough.
+        tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
         let mut buf = BytesMut::with_capacity(preamble::MAX_PREAMBLE);
         let end = loop {
             match preamble::find_line(&buf) {
