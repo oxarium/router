@@ -23,15 +23,16 @@ fn app_keys(db: &DbSpec) -> Result<Keys, String> {
     db.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).ok_or_else(|| "app login".to_owned())
 }
 
-/// A normal client from another address: logs in and runs a query with a 1 MiB `Parse`.
+/// A normal client from another address: logs in and runs a query with a 512 KiB `Parse` (held
+/// whole, so it needs a share; a fifth address gets a quarter of what is free).
 async fn served_from(h: &RouterHandle, last: u8, db: &DbSpec, pw: &str) -> TestResult {
     let s = pgraw::connect_from(from(last), h.pg).await.map_err(err("connect"))?;
     let mut c = tokio_postgres::Config::new();
     c.user(user("app", db)).password(pw).dbname("main");
     let (client, conn) = c.connect_raw(s, NoTls).await.map_err(err("login"))?;
     tokio::spawn(conn);
-    let q = format!("SELECT length('{}')", "x".repeat(MIB));
-    client.query_one(q.as_str(), &[]).await.map_err(err("1 MiB Parse"))?;
+    let q = format!("SELECT length('{}')", "x".repeat(MIB / 2));
+    client.query_one(q.as_str(), &[]).await.map_err(err("512 KiB Parse"))?;
     Ok(())
 }
 
@@ -104,6 +105,9 @@ pub async fn one_address_gets_half_then_a_quarter_of_what_is_free(env: Arc<Env>)
 pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(4);
     env.cp.add(db.clone());
+    // A database gets half of the budget: the second Parse goes to another one.
+    let (other, _) = env.database(2);
+    env.cp.add(other.clone());
     let h =
         env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "67108864"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
     let (keys, login) = (app_keys(&db)?, user("app", &db));
@@ -114,7 +118,7 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
     a.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a"))?;
     let announced = Instant::now();
     let mut a2 = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a2"))?;
-    pgraw::login(&mut a2, &login, &keys).await?;
+    pgraw::login(&mut a2, &user("app", &other), &app_keys(&other)?).await?;
     a2.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a2"))?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     // A third large message of the address waits 500 ms for a share, then 53200.
