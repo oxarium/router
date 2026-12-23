@@ -521,3 +521,39 @@ fn search_path_changes_the_server_name() {
     let b = names(&h.take_wire())[0].1.clone();
     assert_ne!(a, b);
 }
+
+#[test]
+fn a_streamed_bind_is_rewritten_like_a_held_one() {
+    let big = |stmt: &str| {
+        msg(frontend::BIND, |b| {
+            put_cstr(b, b"p1");
+            put_cstr(b, stmt.as_bytes());
+            b.put_slice(&[0, 1, 0, 1, 0, 1]);
+            b.put_u32(100_000);
+            b.put_slice(&[7u8; 100_000]);
+            b.put_slice(&[0, 0]);
+        })
+    };
+    for (rewrite, stmt) in [(true, "s1"), (true, "unknown"), (true, ""), (false, "s1")] {
+        let held = {
+            let mut h = Harness::new(rewrite);
+            h.client(&parse_msg("s1", "select length($1)"));
+            h.take_wire();
+            h.reattach();
+            h.client(&big(stmt));
+            h.take_wire()
+        };
+        let mut h = Harness::new(rewrite);
+        h.client(&parse_msg("s1", "select length($1)"));
+        h.take_wire();
+        h.reattach();
+        let m = big(stmt);
+        let body_len = m.len() - 5;
+        let names_end = 5 + 3 + stmt.len() + 1;
+        h.t.on_client_bind_head(&m[5..names_end], body_len, &mut h.cs, &mut h.srv).unwrap();
+        let mut streamed = h.take_wire();
+        streamed.extend_from_slice(&m[names_end..]);
+        assert_eq!(streamed, held, "rewrite {rewrite}, statement {stmt:?}");
+        assert!(h.t.in_extended && h.t.owes_responses());
+    }
+}

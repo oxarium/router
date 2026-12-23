@@ -133,7 +133,7 @@ pub async fn oversize_message_and_large_streams(env: Arc<Env>) -> TestResult {
     env.cp.add(db.clone());
     let h = env.router(&[("OXARIUM_ROUTER_MAX_MESSAGE_BYTES", "1048576")]).await?;
     let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
-    // 600 KiB query (streamed through) and 600 KiB bind parameter (held).
+    // 600 KiB query and 600 KiB bind parameter (both streamed through).
     let literal = "x".repeat(600 * 1024);
     let rows = c.simple_query(&format!("SELECT length('{literal}')")).await.map_err(err("large query"))?;
     let n = rows.iter().find_map(|m| match m {

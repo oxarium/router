@@ -1,0 +1,132 @@
+//! The router bounds its own memory (fleet-protocol.md "The routers bound themselves"): a large
+//! `Bind` streams, a `Parse` is held up to a cap, one address gets a quarter of the connections
+//! and of the budget, nobody waits for a share for ever and nobody keeps one without progress.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oxarium_router_testkit::pgraw;
+use oxarium_router_testkit::routes::{DbSpec, Keys};
+use tokio::io::AsyncWriteExt;
+use tokio_postgres::NoTls;
+
+use crate::harness::{Env, RouterHandle, TestResult, ensure, err, sqlstate, user};
+
+const MIB: usize = 1 << 20;
+
+fn from(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, last))
+}
+
+fn app_keys(db: &DbSpec) -> Result<Keys, String> {
+    db.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).ok_or_else(|| "app login".to_owned())
+}
+
+/// A normal client from another address: logs in and runs a query with a 1 MiB `Parse`.
+async fn served_from(h: &RouterHandle, last: u8, db: &DbSpec, pw: &str) -> TestResult {
+    let s = pgraw::connect_from(from(last), h.pg).await.map_err(err("connect"))?;
+    let mut c = tokio_postgres::Config::new();
+    c.user(user("app", db)).password(pw).dbname("main");
+    let (client, conn) = c.connect_raw(s, NoTls).await.map_err(err("login"))?;
+    tokio::spawn(conn);
+    let q = format!("SELECT length('{}')", "x".repeat(MIB));
+    client.query_one(q.as_str(), &[]).await.map_err(err("1 MiB Parse"))?;
+    Ok(())
+}
+
+/// The first error code a connection gets within `wait`.
+async fn first_error(s: &mut tokio::net::TcpStream, wait: Duration) -> Result<String, String> {
+    tokio::time::timeout(wait, async {
+        loop {
+            match pgraw::read_message(s).await? {
+                (b'E', body) => return Ok(pgraw::error_code(&body)),
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("no error within {} s", wait.as_secs()))?
+}
+
+pub async fn a_large_bind_streams_and_a_large_parse_is_refused(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    // 32 MiB: 8 MiB for held messages, 2 MiB per address, so a Parse of 2 MiB at most.
+    let h = env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432")]).await?;
+    let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    // A named statement (rewritten in transaction mode) bound to 20 MiB: more than the whole budget.
+    let stmt = c.prepare("SELECT length($1::bytea)").await.map_err(err("prepare"))?;
+    let value = vec![7u8; 20 * MIB];
+    let n: i32 = c.query_one(&stmt, &[&value]).await.map_err(err("20 MiB Bind"))?.get(0);
+    ensure(usize::try_from(n).ok() == Some(20 * MIB), format!("length {n}"))?;
+    // Twice at once, on two clients.
+    let d = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("second client"))?;
+    let stmt_d = d.prepare("SELECT length($1::bytea)").await.map_err(err("prepare"))?;
+    let (a, b) = tokio::join!(c.query_one(&stmt, &[&value]), d.query_one(&stmt_d, &[&value]));
+    a.map_err(err("Bind a"))?;
+    b.map_err(err("Bind b"))?;
+    // A Parse is held whole: 1 MiB is, 3 MiB is more than the router holds.
+    let q = format!("SELECT length('{}')", "x".repeat(MIB));
+    c.query_one(q.as_str(), &[]).await.map_err(err("1 MiB Parse"))?;
+    let q = format!("SELECT length('{}')", "x".repeat(3 * MIB));
+    let e = c.query_one(q.as_str(), &[]).await.err().ok_or("a 3 MiB Parse was held")?;
+    ensure(sqlstate(&e) == "54000", format!("3 MiB Parse: {e}"))?;
+    d.simple_query("SELECT 1").await.map_err(err("the other client goes on"))?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn one_address_gets_a_quarter_of_the_connections(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(2);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "8")]).await?;
+    // Two connections of one address that never authenticate fill its quarter.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?);
+    }
+    let mut third = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?;
+    let code = first_error(&mut third, Duration::from_secs(3)).await?;
+    ensure(code == "53300", format!("a third connection of the address: {code}"))?;
+    // Another address is served.
+    served_from(&h, 3, &db, &pw["app"]).await?;
+    // Its slots come back when its connections end.
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    served_from(&h, 1, &db, &pw["app"]).await?;
+    h.stop().await;
+    Ok(())
+}
+
+pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(4);
+    env.cp.add(db.clone());
+    let h =
+        env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
+    let (keys, login) = (app_keys(&db)?, user("app", &db));
+    // One address announces a Parse of its whole share (2 MiB) and sends nothing more.
+    let mut a = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a"))?;
+    pgraw::login(&mut a, &login, &keys).await?;
+    a.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a"))?;
+    let announced = Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A second large message of the address waits 500 ms for a share, then 53200.
+    let mut b = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect b"))?;
+    pgraw::login(&mut b, &login, &keys).await?;
+    b.write_all(&pgraw::announce(b'P', MIB)).await.map_err(err("announce b"))?;
+    let asked = Instant::now();
+    let code = first_error(&mut b, Duration::from_secs(5)).await?;
+    ensure(code == "53200", format!("waiting for a share: {code}"))?;
+    ensure(asked.elapsed() >= Duration::from_millis(400), format!("refused after {:?}", asked.elapsed()))?;
+    // Another address is not held up by it.
+    served_from(&h, 4, &db, &pw["app"]).await?;
+    // The share without progress ends: 10 s of grace and 1 ms per KiB announced.
+    let code = first_error(&mut a, Duration::from_secs(20)).await?;
+    ensure(code == "08P01", format!("a stalled message: {code}"))?;
+    ensure(announced.elapsed() >= Duration::from_secs(10), format!("ended after {:?}", announced.elapsed()))?;
+    // Its share is back.
+    served_from(&h, 1, &db, &pw["app"]).await?;
+    h.stop().await;
+    Ok(())
+}

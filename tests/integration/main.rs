@@ -12,6 +12,7 @@
 mod auth;
 mod control;
 mod harness;
+mod memory;
 mod pooling;
 mod robustness;
 mod rotation;
@@ -68,6 +69,9 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rotation::the_old_password_ends_on_time_without_the_control_plane,
         rotation::the_upstream_key_changes_in_either_order,
         rotation::a_held_handshake_does_not_outlive_a_revocation,
+        memory::a_large_bind_streams_and_a_large_parse_is_refused,
+        memory::one_address_gets_a_quarter_of_the_connections,
+        memory::a_held_message_needs_progress_and_nobody_waits_for_ever,
         control::trusted_console,
         control::relay_tunnel,
         control::refused_client_certificates,
