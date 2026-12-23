@@ -565,8 +565,15 @@ async fn setup<C: ClientIo>(
     };
     let ctl = Arc::new(SessionCtl::default());
     let session_id = router.next_session_id();
-    pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
+    let verdict = pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
     let registered = Registered { pool: pool.clone(), id: session_id };
+    // The routes changed during the handshake (a revocation, an expiry, an old password that
+    // ended): no server connection, not one query.
+    if let Some(reason) = verdict {
+        let (code, message) = reason.error();
+        fatal(&mut io, &mut out, code, message).await;
+        return None;
+    }
     let cancel = router.cancels.register();
     let label = login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
     tracing::debug!(db_ref = %pool.db_ref, login = label, role = %role, ?mode, %peer, "client connected");

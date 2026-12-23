@@ -160,19 +160,24 @@ struct SessionEntry {
     ctl: Arc<SessionCtl>,
 }
 
-/// Whether a session logged in with keys its login no longer accepts at `now` in `route`: a
-/// rotation's old password after its end, or when the old keys left the routes. Session logins
-/// (`s_…`) and trusted sessions (`platform`, the console) are not ended by it; a login that went
-/// away is [`KillReason::LoginRemoved`]'s.
-fn rotated(s: &SessionEntry, route: &DbRoute, now: SystemTime) -> bool {
-    let (Some(login), Some(stored_key)) = (s.login.as_ref(), s.stored_key.as_ref()) else { return false };
-    if login.is_session_login() {
-        return false;
+/// The one decision whether a session may go on in `route` at `now`, used by
+/// [`DbPool::update_route`], [`DbPool::expire_sessions`] and [`DbPool::register_session`]:
+/// - its login went away, or its role changed: [`KillReason::LoginRemoved`];
+/// - its login expired (a session login `s_…`): [`KillReason::LoginExpired`];
+/// - it logged in with keys its login no longer accepts (a rotation's old password after its
+///   end, or once the old keys left the routes): [`KillReason::PasswordRotated`]. Session logins
+///   keep their one password, and trusted sessions (`platform`, the console) have no keys.
+fn verdict(s: &SessionEntry, route: &DbRoute, now: SystemTime) -> Option<KillReason> {
+    let login = s.login.as_ref()?;
+    let current = match route.logins.get(&login.user) {
+        Some(current) if current.role == login.role => current,
+        _ => return Some(KillReason::LoginRemoved),
+    };
+    if login.expired(now) || current.expired(now) {
+        return Some(KillReason::LoginExpired);
     }
-    match route.logins.get(&login.user) {
-        Some(current) if current.role == login.role => !current.accepts(stored_key, now),
-        _ => false,
-    }
+    let stored_key = s.stored_key.as_ref()?;
+    (!login.is_session_login() && !current.accepts(stored_key, now)).then_some(KillReason::PasswordRotated)
 }
 
 /// Why a server connection could not be had.
@@ -366,6 +371,10 @@ impl DbPool {
 
     // ---- sessions ----------------------------------------------------------
 
+    /// Registers a session, then asks [`verdict`] about it against the route of this moment: a
+    /// handshake that began before a route change and ended after it cannot slip past the change's
+    /// scan, because [`DbPool::update_route`] replaces the route before it scans, so one of the two
+    /// sees the other. `Some`: the session is killed already and must get no server connection.
     pub fn register_session(
         &self,
         id: u64,
@@ -373,9 +382,19 @@ impl DbPool {
         stored_key: Option<crate::scram::Key>,
         mode: PoolMode,
         ctl: Arc<SessionCtl>,
-    ) {
-        let entry = SessionEntry { login, stored_key, mode, ctl };
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(id, entry);
+    ) -> Option<KillReason> {
+        let entry = SessionEntry { login, stored_key, mode, ctl: ctl.clone() };
+        let route = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let route = self.route();
+            let reason = verdict(&entry, &route, SystemTime::now());
+            sessions.insert(id, entry);
+            reason
+        };
+        if let Some(reason) = route {
+            ctl.kill(reason);
+        }
+        route
     }
 
     pub fn unregister_session(&self, id: u64) {
@@ -394,17 +413,11 @@ impl DbPool {
         n
     }
 
-    /// Ends sessions whose login expired at or before `now`, and those opened with a password whose
-    /// old keys ended.
+    /// Ends the sessions [`verdict`] ends at `now`: logins that expired, and passwords whose old
+    /// keys ended.
     pub fn expire_sessions(&self, now: SystemTime) -> usize {
         let route = self.route();
-        self.kill_sessions(|s| {
-            let login = s.login.as_ref()?;
-            if login.expired(now) {
-                return Some(KillReason::LoginExpired);
-            }
-            rotated(s, &route, now).then_some(KillReason::PasswordRotated)
-        })
+        self.kill_sessions(|s| verdict(s, &route, now))
     }
 
     // ---- route changes -------------------------------------------------------
@@ -439,22 +452,13 @@ impl DbPool {
             });
             tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "upstream changed");
         }
-        // Logins that disappeared, or whose role changed.
-        let n = self.kill_sessions(|s| {
-            let l = s.login.as_ref()?;
-            match new.logins.get(&l.user) {
-                Some(n) if n.role == l.role => None,
-                _ => Some(KillReason::LoginRemoved),
-            }
-        });
-        if n > 0 {
-            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "login removed");
-        }
-        // Connections opened with a password that is neither the current one nor a living old one.
+        // Logins that went away or expired, and passwords that are neither the current one nor a
+        // living old one ([`verdict`]). The route was replaced above, before this scan: a session
+        // that registers meanwhile is judged by `register_session` against the new one.
         let now = SystemTime::now();
-        let n = self.kill_sessions(|s| rotated(s, &new, now).then_some(KillReason::PasswordRotated));
+        let n = self.kill_sessions(|s| verdict(s, &new, now));
         if n > 0 {
-            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "old password ended");
+            tracing::info!(db_ref = %self.db_ref, sessions_ended = n, "sessions ended by the new routes");
         }
     }
 
