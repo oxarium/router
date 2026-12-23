@@ -59,7 +59,7 @@ pub async fn run(args: &Args) -> bool {
         Some(list) => list.split(',').map(str::to_owned).collect(),
     };
     let seconds = Duration::from_secs(args.get("seconds", 30u64));
-    let limit_mb: u64 = args.get("memory-mb", 0u64);
+    let limit_mb: u64 = args.get("memory-mb", 0u64) + args.get("kernel-mb", 0u64);
     let mut passed = true;
     for name in scenarios {
         let mut stack = Stack::start(args, &["-c", "max_connections=200"]).await;

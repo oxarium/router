@@ -7,11 +7,13 @@
 //! devstack pgbench --router-bin PATH [--seconds 20] [--clients 10] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
-//! devstack attack  --router-bin PATH --memory-mb 128 [--scenario all] [--seconds 30]
+//! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
 //! ```
 //!
 //! With `--memory-mb` the router runs in a container with that memory limit (no swap), as the
-//! agent runs it; the binary must then be static (the release build).
+//! agent runs it; the binary must then be static (the release build). `--kernel-mb` is added to
+//! the container's limit, not to the router's: the kernel's socket buffers are charged to the
+//! container, and the node agent gives it the top of `net.ipv4.tcp_mem` for them.
 //!
 //! Everything it creates is named `oxarium-router-test-*` and removed on exit.
 
@@ -135,6 +137,7 @@ impl Stack {
         // Free ports are picked before the router binds them, so another
         // process may take one in between: retry with new ports.
         let memory_mb: Option<u64> = args.string("memory-mb").and_then(|m| m.parse().ok());
+        let kernel_mb: u64 = args.get("kernel-mb", 0u64);
         let container = memory_mb.map(|_| format!("{}{}-router", docker::NAME_PREFIX, std::process::id()));
         let mut attempt = 0;
         let (router, router_pg, router_control, router_health) = loop {
@@ -162,7 +165,12 @@ impl Stack {
                     let mut c = Command::new("docker");
                     // Not --rm: how it ended is read after it ended (stop removes it).
                     c.args(["run", "--name", name, "--network", "host", "--label", "oxarium-router-test=1"])
-                        .args(["--memory", &format!("{mb}m"), "--memory-swap", &format!("{mb}m")])
+                        .args([
+                            "--memory",
+                            &format!("{}m", mb + kernel_mb),
+                            "--memory-swap",
+                            &format!("{}m", mb + kernel_mb),
+                        ])
                         .args(["--ulimit", "nofile=65536:65536", "--user", &format!("{}:{}", host_uid(), host_gid())])
                         .args(["-v", &format!("{bin}:/oxarium-router:ro"), "-v", &format!("{d}:{d}:ro")])
                         .args(["--entrypoint", "/oxarium-router"]);

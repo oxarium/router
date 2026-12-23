@@ -97,12 +97,16 @@ jobs:
           key: attack
       - name: devstack
         run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
-      - name: Attacks at 128 MiB
+      - name: Attacks at 128 MiB, the kernel's buffers at a 1 GB server's limit
         run: |
           set -euo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
           status=0
-          target/release/devstack attack --router-bin out/oxarium-router --memory-mb 128 --seconds 30 | tee attack.txt || status=$?
+          # A 1 GB server's tcp_mem (a sixteenth of its memory x 0.75, 1, 1.5, in pages; the runner's
+          # is 16 times that), and the container gets its top beside the router's 128 MiB, as the
+          # node agent gives it: the kernel's socket buffers are charged to the container.
+          sudo sysctl -w net.ipv4.tcp_mem="11700 15600 23400"
+          target/release/devstack attack --router-bin out/oxarium-router --memory-mb 128 --kernel-mb 91 --seconds 30 | tee attack.txt || status=$?
           { echo '```'; grep '^attack\|^  ' attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
