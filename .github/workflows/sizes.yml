@@ -1,0 +1,32 @@
+# Measurement only: the layout of the session future (rustc -Zprint-type-sizes, nightly), for the
+# pushed commit and for a71aed5, the last one whose size test passed.
+name: sizes
+
+on:
+  push:
+    branches: ["sizes/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  sizes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Layouts
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal
+          git worktree add -q ../before a71aed5
+          for dir in . ../before; do
+            echo "## $(git -C "$dir" rev-parse --short HEAD)"
+            (cd "$dir" && cargo +nightly rustc -q -p oxarium-router --lib -- -Zprint-type-sizes 2>/dev/null) > "$dir/sizes.txt" || true
+            for f in 'session::serve<tokio::net::TcpStream>' 'session::run<tokio::net::TcpStream>' 'session::setup<tokio::net::TcpStream>'; do
+              awk -v f="$f" 'index($0, "type: `{async fn body of " f "()}`") {p=1; print; next} p && /^print-type-size type:/ {p=0} p' "$dir/sizes.txt" | head -80
+            done
+            grep -E 'type: `(server::ServerConn|session::pump::Pump<tokio::net::TcpStream>|session::Session<tokio::net::TcpStream>)`' -A40 "$dir/sizes.txt" | grep -E 'type:|field' | head -80
+          done
