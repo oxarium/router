@@ -444,7 +444,7 @@ pub async fn select_speed(addr: SocketAddr, t: Arc<Tenant>) -> String {
     let round = async {
         let mut s = session_from(super::CLIENT, addr, &t).await?;
         let started = Instant::now();
-        s.write_all(&pgraw::message(b'Q', b"SELECT repeat('x', 1048576) FROM generate_series(1, 64)\0"))
+        s.write_all(&pgraw::message(b'Q', b"SELECT repeat('x', 524288) FROM generate_series(1, 128)\0"))
             .await
             .map_err(|e| format!("write: {}", e.kind()))?;
         let mut bytes = 0usize;
