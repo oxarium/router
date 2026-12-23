@@ -44,7 +44,9 @@ pub async fn run(args: &Args) -> bool {
     for name in scenarios {
         let mut stack = Stack::start(args, &["-c", "max_connections=200"]).await;
         let (victim, victim_pw) = stack.database(5);
-        let (target, _) = stack.database(5);
+        let (mut target, _) = stack.database(5);
+        // The attacker's database lets many clients in: the caps under test are the router's.
+        target.max_clients = 5_000;
         let g = stack.cp.update(|all| {
             all.push(victim.clone());
             all.push(target.clone());
@@ -146,6 +148,11 @@ async fn probe(addr: SocketAddr, db: &DbSpec, pw: &str, large: bool) -> Result<(
     Ok(())
 }
 
+/// Time to the end of the attack, and 10 s more for its last round.
+fn left(end: Instant) -> Duration {
+    end.saturating_duration_since(Instant::now()) + Duration::from_secs(10)
+}
+
 async fn session(addr: SocketAddr, user: &str, keys: &Keys) -> Result<tokio::net::TcpStream, String> {
     let mut s = pgraw::connect_from(ATTACKER, addr).await.map_err(|e| format!("connect: {e}"))?;
     pgraw::login(&mut s, user, keys).await?;
@@ -183,8 +190,9 @@ async fn bind(addr: SocketAddr, user: &str, keys: &Keys, end: Instant) -> String
                     s.write_all(&pgraw::execute_sync()).await.map_err(w)?;
                     pgraw::until_ready(&mut s, Duration::from_secs(60)).await
                 };
-                match round.await {
-                    Ok(None) => done.fetch_add(1, Ordering::Relaxed),
+                // A router that never reads the rest (waiting for budget) must not hang the test.
+                match tokio::time::timeout(left(end), round).await {
+                    Ok(Ok(None)) => done.fetch_add(1, Ordering::Relaxed),
                     _ => refused.fetch_add(1, Ordering::Relaxed),
                 };
             }
@@ -227,7 +235,7 @@ async fn announce(addr: SocketAddr, user: &str, keys: &Keys, end: Instant) -> St
                     }
                     Ok::<(), String>(())
                 };
-                if round.await.is_err() {
+                if !matches!(tokio::time::timeout(left(end), round).await, Ok(Ok(()))) {
                     ended.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
