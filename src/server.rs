@@ -91,6 +91,11 @@ pub struct ServerConn {
     /// Opened for the `platform` role outside the pool's size; closed on
     /// release and its slot returned to [`crate::pool::DbPool`]'s platform cap.
     pub platform: bool,
+    /// Its receive buffer was bounded under pressure, for the socket's life
+    /// (crate::sockopt::SERVER_RECEIVE_BUFFER): replaced in calm.
+    pub tightened: bool,
+    /// The socket's inode (crate::pressure).
+    pub inode: u64,
 }
 
 impl fmt::Debug for ServerConn {
@@ -163,6 +168,7 @@ async fn read_message(stream: &mut TcpStream, buf: &mut BytesMut) -> Result<(u8,
 
 /// Opens and authenticates a server connection as `role` on database
 /// `main`.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect(
     addr: SocketAddr,
     role: &Arc<str>,
@@ -170,8 +176,9 @@ pub async fn connect(
     upstream_gen: u64,
     connect_timeout: Duration,
     startup_timeout: Duration,
+    tight: bool,
 ) -> Result<ServerConn, ConnectError> {
-    let stream = match tokio::time::timeout(connect_timeout, crate::sockopt::connect_server(addr)).await {
+    let stream = match tokio::time::timeout(connect_timeout, crate::sockopt::connect_server(addr, tight)).await {
         Err(_) => return Err(ConnectError::Unreachable(std::io::ErrorKind::TimedOut.into())),
         Ok(Err(e)) if is_unreachable(&e) => return Err(ConnectError::Unreachable(e)),
         Ok(Err(e)) => return Err(ConnectError::Io(e)),
@@ -180,7 +187,12 @@ pub async fn connect(
     let _ = stream.set_nodelay(true);
     crate::sockopt::server(&stream);
     match tokio::time::timeout(startup_timeout, startup(stream, addr, role, creds, upstream_gen)).await {
-        Ok(r) => r,
+        Ok(Ok(mut conn)) => {
+            conn.tightened = tight;
+            conn.inode = crate::sockopt::inode(&conn.stream);
+            Ok(conn)
+        }
+        Ok(Err(e)) => Err(e),
         Err(_) => Err(ConnectError::Timeout),
     }
 }
@@ -307,6 +319,8 @@ async fn startup(
                     rbuf: BytesMut::new(),
                     session: false,
                     platform: false,
+                    tightened: false,
+                    inode: 0,
                 });
             }
             _ => return Err(ConnectError::Protocol("unexpected message during startup")),

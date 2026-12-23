@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::budget::Source;
 use crate::params::{self, ParamMap};
-use crate::pool::{AcquireError, DbPool, SessionCtl};
+use crate::pool::{AcquireError, DbPool, KillReason, SessionCtl};
 use crate::prepared::ClientStatements;
 use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
@@ -568,8 +568,12 @@ async fn setup<C: ClientIo>(
         }
     };
     let ctl = Arc::new(SessionCtl::default());
+    ctl.client_inode.store(crate::sockopt::inode(io.tcp()), std::sync::atomic::Ordering::Relaxed);
+    ctl.moved_ms.store(crate::pressure::now_ms(), std::sync::atomic::Ordering::Relaxed);
     let session_id = router.next_session_id();
     let verdict = pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
+    // After it is registered: a level the watcher sets meanwhile reaches it either way.
+    ctl.set_level(router.pressure.level());
     let registered = Registered { pool: pool.clone(), id: session_id };
     // The routes changed during the handshake (a revocation, an expiry, an old password that
     // ended): no server connection, not one query.
@@ -699,6 +703,30 @@ enum Ended {
     Error,
 }
 
+/// `work`, or the reason the session was killed meanwhile (a session waiting for a server is
+/// not polled otherwise).
+async fn until_killed<T>(ctl: &SessionCtl, work: impl std::future::Future<Output = T>) -> Result<T, KillReason> {
+    let kill = std::future::poll_fn(|cx| match ctl.poll_killed(cx) {
+        Some(reason) => std::task::Poll::Ready(reason),
+        None => std::task::Poll::Pending,
+    });
+    tokio::select! {
+        biased;
+        reason = kill => Err(reason),
+        done = work => Ok(done),
+    }
+}
+
+/// Ends a killed session. Under memory pressure without a last word: what it holds goes at once,
+/// and a client that does not read would not read it.
+async fn killed<C: ClientIo>(pump: &mut Pump<C>, reason: KillReason) -> Ended {
+    if reason != KillReason::Pressure {
+        let (code, message) = reason.error();
+        fatal(&mut pump.client, &mut pump.cout, code, message).await;
+    }
+    Ended::Killed
+}
+
 async fn run<C: ClientIo>(
     router: &Router,
     pool: &DbPool,
@@ -716,8 +744,9 @@ async fn run<C: ClientIo>(
         }
         match event {
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
-            Ok(Event::NeedServer) => match Box::pin(pool.acquire(router, role)).await {
-                Ok(mut conn) => {
+            Ok(Event::NeedServer) => match until_killed(ctl, Box::pin(pool.acquire(router, role))).await {
+                Err(reason) => return killed(pump, reason).await,
+                Ok(Ok(mut conn)) => {
                     let now = std::time::Instant::now();
                     pool.stats.queue_wait.record(now.saturating_duration_since(asked));
                     pump.attached_at = Some(now);
@@ -736,7 +765,7 @@ async fn run<C: ClientIo>(
                         s.state.statements.new_batch();
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     pool.stats.error();
                     let (code, message) = acquire_error(&e);
                     fatal(&mut pump.client, &mut pump.cout, &code, &message).await;
@@ -828,11 +857,7 @@ async fn run<C: ClientIo>(
                 fatal(&mut pump.client, &mut pump.cout, "08006", "server connection lost").await;
                 return Ended::Server;
             }
-            Ok(Event::Killed(reason)) => {
-                let (code, message) = reason.error();
-                fatal(&mut pump.client, &mut pump.cout, code, message).await;
-                return Ended::Killed;
-            }
+            Ok(Event::Killed(reason)) => return killed(pump, reason).await,
             Ok(Event::InternalFailed(e)) => {
                 fatal_fields(&mut pump.client, &mut pump.cout, &e).await;
                 return Ended::Error;

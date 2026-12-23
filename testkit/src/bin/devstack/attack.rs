@@ -445,7 +445,7 @@ async fn unauth(addr: SocketAddr, user: &str, end: Instant) -> String {
 
 /// What one connection costs: 200 authenticated idle connections (after one query each), then
 /// 200 that sent a startup message and nothing more, from 200 addresses (within the caps at 128
-/// MiB and within what a machine of 1 GB lets the router take, 487).
+/// MiB and within what a machine of 1 GB lets the router take, 650).
 async fn cost(stack: &Stack, target: &DbSpec, keys: &Keys) -> String {
     const N: usize = 200;
     let settle = || tokio::time::sleep(Duration::from_secs(3));

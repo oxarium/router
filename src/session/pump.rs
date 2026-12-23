@@ -10,6 +10,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -35,15 +36,26 @@ pub trait ClientIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+
+    /// The TCP socket underneath (socket options under pressure).
+    fn tcp(&self) -> &TcpStream;
 }
 
 impl ClientIo for TcpStream {
     fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         TcpStream::poll_read_ready(self, cx)
     }
+
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
 }
 
-impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {}
+impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        self.get_ref().0
+    }
+}
 
 const CLIENT_READ_CHUNK: usize = 8 * 1024;
 const SERVER_READ_CHUNK: usize = 32 * 1024;
@@ -207,6 +219,8 @@ pub struct Pump<C> {
     /// `Sync`, answered with `ReadyForQuery` (#37).
     pub discard_until_sync: bool,
     discard_left: usize,
+    /// The pressure level the sockets were last set for.
+    applied: crate::pressure::Level,
 }
 
 impl<C: ClientIo> Pump<C> {
@@ -250,17 +264,24 @@ impl<C: ClientIo> Pump<C> {
             traffic: None,
             discard_until_sync: false,
             discard_left: 0,
+            applied: crate::pressure::Level::Calm,
         }
     }
 
     /// Attaches a server connection with a fresh tracker.
-    pub fn attach(&mut self, conn: ServerConn) {
+    pub fn attach(&mut self, mut conn: ServerConn) {
         self.tracker = Tracker::new();
         self.s_stream_left = 0;
+        if self.applied >= crate::pressure::Level::Tight && !conn.tightened {
+            crate::sockopt::tighten_server(&conn.stream);
+            conn.tightened = true;
+        }
+        self.ctl.server_inode.store(conn.inode, Ordering::Relaxed);
         self.server = Some(conn);
     }
 
     pub fn detach(&mut self) -> Option<ServerConn> {
+        self.ctl.server_inode.store(0, Ordering::Relaxed);
         self.server.take()
     }
 
@@ -310,7 +331,46 @@ impl<C: ClientIo> Pump<C> {
         None
     }
 
+    /// The socket options of a pressure level that changed: under pressure a low lowat for the
+    /// client and a bounded receive buffer for the attached server (for its life); in calm the
+    /// client's lowat is the kernel's again.
+    fn apply_level(&mut self) {
+        let level = self.ctl.level();
+        if level == self.applied {
+            return;
+        }
+        let tight = level >= crate::pressure::Level::Tight;
+        if tight != (self.applied >= crate::pressure::Level::Tight) {
+            crate::sockopt::client_lowat(self.client.tcp(), tight);
+        }
+        if tight
+            && let Some(s) = self.server.as_mut()
+            && !s.tightened
+        {
+            crate::sockopt::tighten_server(&s.stream);
+            s.tightened = true;
+        }
+        self.applied = level;
+    }
+
+    /// What the router queues for this session, and that it moved (crate::pressure).
+    fn note(&self, moved: bool) {
+        let server = self.server.as_ref().map_or(0, |s| s.rbuf.len() + s.state.wbuf.len());
+        self.ctl.queued.store(self.cin.len() + self.cout.len() + server, Ordering::Relaxed);
+        if moved {
+            self.ctl.moved_ms.store(crate::pressure::now_ms(), Ordering::Relaxed);
+        }
+    }
+
     pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, PumpError>> {
+        self.apply_level();
+        let mut moved = false;
+        let result = self.poll_inner(cx, &mut moved);
+        self.note(moved);
+        result
+    }
+
+    fn poll_inner(&mut self, cx: &mut Context<'_>, moved: &mut bool) -> Poll<Result<Event, PumpError>> {
         loop {
             if let Some(reason) = self.ctl.poll_killed(cx) {
                 return Poll::Ready(Ok(Event::Killed(reason)));
@@ -421,6 +481,7 @@ impl<C: ClientIo> Pump<C> {
                 self.shrink_idle();
                 return Poll::Pending;
             }
+            *moved = true;
         }
     }
 

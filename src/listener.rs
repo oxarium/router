@@ -40,6 +40,9 @@ impl Drop for ConnSlot {
 /// (one office, or a proxy, is often one address).
 fn take_slot(router: &Arc<Router>, source: Option<Source>) -> Option<ConnSlot> {
     let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
+    if n == 1 {
+        router.pressure.wake();
+    }
     let mut slot = ConnSlot(router.clone(), None);
     let max = router.config.max_client_connections;
     if n > max {
@@ -89,6 +92,9 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
         }
         let _ = stream.set_nodelay(true);
         crate::sockopt::client(&stream);
+        if router.pressure.tight() {
+            crate::sockopt::client_lowat(&stream, true);
+        }
         let Some(slot) = take_slot(&router, Some(Source::of(peer.ip()))) else {
             tokio::spawn(refuse(stream));
             continue;

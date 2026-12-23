@@ -18,6 +18,7 @@ pub mod params;
 pub mod pool;
 pub mod preamble;
 pub mod prepared;
+pub mod pressure;
 pub mod protocol;
 pub mod rand;
 pub mod router;
@@ -130,6 +131,7 @@ pub fn start(config: Config, listeners: Listeners) -> Arc<Router> {
     background(&router, cpclient::run_reports(router.clone()));
     background(&router, router.clone().run_reaper());
     background(&router, router.clone().run_expiry());
+    background(&router, router.clone().run_pressure());
     tokio::spawn(listener::run_pg(router.clone(), listeners.pg));
     tokio::spawn(listener::run_control(router.clone(), listeners.control));
     let health_router = router.clone();

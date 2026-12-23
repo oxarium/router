@@ -34,8 +34,9 @@ pub struct Config {
     /// workload's `resources.memory_bytes`); the caps below follow from it.
     pub memory_bytes: usize,
     /// All client connections, authenticated or not: half of the limit at [`CONNECTION_COST`],
-    /// and no more than the kernel can hold [`KERNEL_RECEIVE_PER_CONNECTION`] for within half of
-    /// the second value of `net.ipv4.tcp_mem` ([`Env::tcp_mem_pressure_bytes`]).
+    /// and no more than the kernel can hold [`KERNEL_RECEIVE_PER_CONNECTION`] for within two
+    /// thirds of the second value of `net.ipv4.tcp_mem` ([`Env::tcp_mem_pressure_bytes`]); the
+    /// pressure watcher covers the rest (crate::pressure).
     pub max_client_connections: usize,
     /// Largest frontend message after authentication (streamed messages; held ones: below).
     pub max_message_bytes: usize,
@@ -278,7 +279,7 @@ impl Config {
             "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS",
             parse(env, "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS")?,
             (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS).min(
-                env.tcp_mem_pressure_bytes().map_or(usize::MAX, |b| (b / 2 / KERNEL_RECEIVE_PER_CONNECTION).max(1)),
+                env.tcp_mem_pressure_bytes().map_or(usize::MAX, |b| (b / 3 * 2 / KERNEL_RECEIVE_PER_CONNECTION).max(1)),
             ),
             &mut warnings,
         );
@@ -446,7 +447,7 @@ mod tests {
         assert_eq!(c.buffer_budget_bytes, 16 << 20);
         assert_eq!(c.max_held_message, 4 << 20, "a quarter of the budget per address");
         assert_eq!(c.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
-        // The kernel's TCP memory: half of tcp_mem[1] at 64 KiB each (1 GB: 15 600 pages, 487).
+        // The kernel's TCP memory: two thirds of tcp_mem[1] at 64 KiB each (1 GB: 15 600 pages, 650).
         struct Machine(Vec<(&'static str, &'static str)>, usize);
         impl Env for Machine {
             fn var(&self, name: &str) -> Option<String> {
@@ -457,10 +458,10 @@ mod tests {
             }
         }
         let c = Config::from_env(&Machine(env(&[]), 15_600 * 4096)).unwrap();
-        assert_eq!(c.max_client_connections, 487);
+        assert_eq!(c.max_client_connections, 650);
         let c = Config::from_env(&Machine(env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "1000")]), 15_600 * 4096))
             .unwrap();
-        assert_eq!(c.max_client_connections, 487, "set by hand above it: lowered");
+        assert_eq!(c.max_client_connections, 650, "set by hand above it: lowered");
         assert_eq!(c.warnings.len(), 1);
         let big = Config::from_env(&Machine(env(&[]), 1 << 40)).unwrap();
         assert_eq!(big.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS), "no difference");

@@ -31,6 +31,8 @@ pub struct Router {
     pub stays: Arc<Budget>,
     /// Client connections (authenticated or not).
     pub connections: AtomicUsize,
+    /// What memory is really used (crate::pressure).
+    pub pressure: crate::pressure::Pressure,
     /// Client connections by address (crate::budget::Source), those that have one.
     pub connections_by_source: Mutex<HashMap<Source, usize>>,
     next_session: AtomicU64,
@@ -57,6 +59,7 @@ impl Router {
             budget: Budget::new(config.buffer_budget_bytes),
             stays: Budget::with_database_share(config.statement_budget_bytes, config.statement_budget_bytes / 4),
             connections: AtomicUsize::new(0),
+            pressure: crate::pressure::Pressure::default(),
             connections_by_source: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
             local_mock_secret: secret,
@@ -118,7 +121,97 @@ impl Router {
             if n > 0 {
                 tracing::debug!(closed = n, "closed idle server connections");
             }
+            // In calm, connections bounded under pressure are replaced, one per pool and tick.
+            if self.pressure.level() == crate::pressure::Level::Calm {
+                for pool in self.pools.all() {
+                    if pool.replace_tightened(&self).await {
+                        tracing::debug!(db_ref = %pool.db_ref, "replaced a server connection bounded under pressure");
+                    }
+                }
+            }
         }
+    }
+
+    /// Watches what memory is really used and sets the pressure level (crate::pressure): every
+    /// tick while there are client connections, nothing while there are none.
+    pub async fn run_pressure(self: Arc<Self>) {
+        use crate::pressure::{Hysteresis, Level, STILL_FOR, Sources, TICK, wanted};
+        let sources = Sources::discover();
+        let mut hysteresis = Hysteresis::default();
+        let mut last_shed: Option<std::time::Instant> = None;
+        loop {
+            if self.connections.load(Ordering::Acquire) == 0 && hysteresis.level() == Level::Calm {
+                self.pressure.woken().await;
+            }
+            tokio::time::sleep(TICK).await;
+            let reading = sources.read();
+            let level = hysteresis.step(wanted(reading.ratio()), std::time::Instant::now());
+            if level != self.pressure.level() {
+                tracing::info!(level = level.as_str(), share = reading.ratio(), "memory pressure");
+                // The level first, then the sessions: one that registers meanwhile reads it.
+                self.pressure.set(level);
+                for pool in self.pools.all() {
+                    for ctl in pool.session_ctls() {
+                        ctl.set_level(level);
+                    }
+                }
+            }
+            // Over: at most once a second (the machine's socket table is read).
+            if level == Level::Over && last_shed.is_none_or(|t| t.elapsed() >= STILL_FOR) {
+                last_shed = Some(std::time::Instant::now());
+                let ended = self.shed(&reading);
+                if ended > 0 {
+                    tracing::warn!(sessions = ended, "ended sessions that held much without moving");
+                }
+            }
+        }
+    }
+
+    /// Ends the sessions that moved nothing for a second and hold the most, until what is used
+    /// would be under half (crate::pressure::pick).
+    fn shed(&self, reading: &crate::pressure::Reading) -> usize {
+        use crate::pressure::{Candidate, machine_queues, now_ms, pick};
+        let now = now_ms();
+        let mut ctls = Vec::new();
+        let mut given_back = 0u64;
+        for pool in self.pools.all() {
+            for ctl in pool.session_ctls() {
+                if ctl.killed().is_some() {
+                    given_back += ctl.queued.load(Ordering::Relaxed) as u64;
+                } else {
+                    ctls.push(ctl);
+                }
+            }
+        }
+        let still: Vec<_> = ctls
+            .into_iter()
+            .filter(|c| now.saturating_sub(c.moved_ms.load(Ordering::Relaxed)) >= STILL_FOR.as_millis() as u64)
+            .collect();
+        if still.is_empty() {
+            return 0;
+        }
+        let inodes: std::collections::HashSet<u64> = still
+            .iter()
+            .flat_map(|c| [c.client_inode.load(Ordering::Relaxed), c.server_inode.load(Ordering::Relaxed)])
+            .filter(|i| *i != 0)
+            .collect();
+        let kernel = machine_queues(&inodes);
+        let candidates: Vec<Candidate> = still
+            .iter()
+            .map(|c| {
+                let of = |inode: u64| if inode == 0 { 0 } else { kernel.get(&inode).copied().unwrap_or(0) };
+                let holds = c.queued.load(Ordering::Relaxed) as u64
+                    + of(c.client_inode.load(Ordering::Relaxed))
+                    + of(c.server_inode.load(Ordering::Relaxed));
+                let still_for = now.saturating_sub(c.moved_ms.load(Ordering::Relaxed));
+                Candidate { holds, still: Duration::from_millis(still_for) }
+            })
+            .collect();
+        let chosen = pick(&candidates, reading, given_back);
+        for &i in &chosen {
+            still[i].kill(crate::pool::KillReason::Pressure);
+        }
+        chosen.len()
     }
 
     /// Ends sessions of `s_…` logins when they expire, and connections opened with a rotated

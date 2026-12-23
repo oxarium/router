@@ -95,6 +95,9 @@ pub enum KillReason {
     UpstreamChanged = 4,
     Shutdown = 5,
     PasswordRotated = 6,
+    /// The machine or the router is short of memory and the session held much without moving
+    /// (crate::pressure).
+    Pressure = 7,
 }
 
 impl KillReason {
@@ -106,6 +109,7 @@ impl KillReason {
             4 => Some(Self::UpstreamChanged),
             5 => Some(Self::Shutdown),
             6 => Some(Self::PasswordRotated),
+            7 => Some(Self::Pressure),
             _ => None,
         }
     }
@@ -119,6 +123,7 @@ impl KillReason {
             Self::UpstreamChanged => ("57P01", "terminating connection because the database moved; reconnect"),
             Self::Shutdown => ("57P01", "terminating connection because the router is shutting down"),
             Self::PasswordRotated => ("57P01", "terminating connection because its password was rotated"),
+            Self::Pressure => ("53200", "terminating connection because the server is short of memory"),
         }
     }
 }
@@ -130,9 +135,29 @@ pub struct SessionCtl {
     waker: AtomicWaker,
     /// Upstream generation of the attached server connection (0: none).
     pub attached_gen: AtomicU64,
+    /// When the session last moved a byte (crate::pressure::Pressure::now_ms).
+    pub moved_ms: AtomicU64,
+    /// What the router queues for the session (its buffers both ways).
+    pub queued: AtomicUsize,
+    /// The inodes of its client socket and of its attached server socket (0: none).
+    pub client_inode: AtomicU64,
+    pub server_inode: AtomicU64,
+    /// The pressure level the session works by (crate::pressure::Level), set by the watcher.
+    level: AtomicU8,
 }
 
 impl SessionCtl {
+    /// A new pressure level: the session's task wakes and applies it.
+    pub fn set_level(&self, level: crate::pressure::Level) {
+        if self.level.swap(level as u8, Ordering::AcqRel) != level as u8 {
+            self.waker.wake();
+        }
+    }
+
+    pub fn level(&self) -> crate::pressure::Level {
+        crate::pressure::Level::from_u8(self.level.load(Ordering::Acquire))
+    }
+
     pub fn kill(&self, reason: KillReason) {
         if self.kill.compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.waker.wake();
@@ -398,6 +423,11 @@ impl DbPool {
             ctl.kill(reason);
         }
         route
+    }
+
+    /// The sessions' controls (crate::pressure).
+    pub fn session_ctls(&self) -> Vec<Arc<SessionCtl>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.ctl.clone()).collect()
     }
 
     pub fn unregister_session(&self, id: u64) {
@@ -701,6 +731,44 @@ impl DbPool {
         n
     }
 
+    /// Replaces one idle connection whose receive buffer was bounded under pressure
+    /// (crate::server::ServerConn::tightened): the new one is opened first, while the marked one
+    /// stays usable, then takes its place if it is still idle. No query waits for this connect.
+    /// Returns whether one was replaced.
+    pub async fn replace_tightened(&self, router: &Router) -> bool {
+        let marked = {
+            let st = self.lock();
+            if st.closed {
+                return false;
+            }
+            st.idle.iter().find(|c| c.tightened).map(|c| (c.inode, c.role.clone()))
+        };
+        let Some((inode, role)) = marked else { return false };
+        let Ok(fresh) = self.open(router, &role).await else { return false };
+        let old = {
+            let mut st = self.lock();
+            match st.idle.iter().position(|c| c.inode == inode) {
+                Some(i) if fresh.upstream_gen == st.upstream_gen => {
+                    let old = st.idle.swap_remove(i);
+                    st.idle.push(fresh);
+                    Ok(old)
+                }
+                // Taken meanwhile, or the upstream changed: the fresh one is one too many.
+                _ => Err(fresh),
+            }
+        };
+        match old {
+            Ok(old) => {
+                tokio::spawn(old.terminate());
+                true
+            }
+            Err(fresh) => {
+                tokio::spawn(fresh.terminate());
+                false
+            }
+        }
+    }
+
     async fn open_counted(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
         let mut guard = SlotGuard { pool: self, armed: true };
         let conn = self.open(router, role).await?;
@@ -780,8 +848,16 @@ impl DbPool {
                 Err(ConnectError::Unreachable(std::io::ErrorKind::NotConnected.into()))
             } else {
                 attempts += 1;
-                server::connect(addr, role, creds, generation, cfg.upstream_connect_timeout, Duration::from_secs(10))
-                    .await
+                server::connect(
+                    addr,
+                    role,
+                    creds,
+                    generation,
+                    cfg.upstream_connect_timeout,
+                    Duration::from_secs(10),
+                    router.pressure.tight(),
+                )
+                .await
             };
             match result {
                 Ok(conn) => {
