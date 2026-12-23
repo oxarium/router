@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
-use super::tracker::{ClientState, TrackError, Tracker};
+use super::tracker::{ClientState, MAX_TRACKED_BYTES, TrackError, Tracker};
 use crate::budget::{Budget, Share};
 use crate::pool::{KillReason, SessionCtl};
 use crate::prepared::{Definitions, StmtDef, statement_id};
@@ -172,7 +172,7 @@ pub struct Pump<C> {
     /// The budget of the client's statement names (transaction mode), in chunks.
     pub statements_budget: Vec<Share>,
     /// The database's statement definitions (transaction mode).
-    pub definitions: Option<DefinitionStore>,
+    pub definitions: Option<Box<DefinitionStore>>,
     /// A share for the next new definition, taken while the pump waited.
     pub definition_share: Option<Share>,
     /// A share for what the router writes of its own for the next message.
@@ -652,7 +652,7 @@ impl<C: ClientIo> Pump<C> {
                 return Ok(Some(Event::NeedWriteBudget(inject)));
             }
             let def = match Self::definition(
-                self.definitions.as_ref(),
+                self.definitions.as_deref(),
                 &mut self.definition_share,
                 &self.cs,
                 self.tracker.skipping(),
@@ -698,6 +698,10 @@ impl<C: ClientIo> Pump<C> {
                 break;
             };
             let total = h.total_len();
+            // A setting the client made too large (`SET search_path` to a few MiB): not held.
+            if h.tag == backend::PARAMETER_STATUS && total > MAX_TRACKED_BYTES + 5 {
+                return Err(PumpError::ParamsTooLarge);
+            }
             if s.rbuf.len() < total {
                 if total > STREAM_THRESHOLD
                     && matches!(h.tag, backend::DATA_ROW | backend::COPY_DATA | backend::FUNCTION_CALL_RESPONSE)

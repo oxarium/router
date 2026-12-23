@@ -678,11 +678,11 @@ async fn setup<C: ClientIo>(
 
     let mut pump =
         Pump::new(io, cin, cs, mode, router.config.max_message_bytes, router.config.max_held_message, ctl.clone());
-    pump.definitions = Some(pump::DefinitionStore {
+    pump.definitions = Some(Box::new(pump::DefinitionStore {
         definitions: pool.definitions.clone(),
         budget: router.stays.clone(),
         database: pool.db_ref.clone(),
-    });
+    }));
     pump.cout = out;
     if let Some(conn) = attached {
         pump.attach(conn);
@@ -855,7 +855,8 @@ async fn run<C: ClientIo>(
                     tracker::MAX_TRACKED_BYTES >> 10
                 );
                 fatal(&mut pump.client, &mut pump.cout, "54000", &message).await;
-                return Ended::Error;
+                // The server connection keeps the setting: it is not given to anybody else.
+                return Ended::Server;
             }
             Err(PumpError::TooManyStatements) => {
                 fatal(&mut pump.client, &mut pump.cout, "54000", "too many prepared statements").await;

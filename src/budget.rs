@@ -44,8 +44,11 @@ struct State {
     databases: HashMap<Arc<str>, usize>,
 }
 
-/// Bytes taken from the budget, given back when dropped.
-pub struct Share {
+/// Bytes taken from the budget, given back when dropped. One pointer: a session keeps several
+/// `Option<Share>`, mostly `None`.
+pub struct Share(Box<Taken>);
+
+struct Taken {
     budget: Arc<Budget>,
     bytes: usize,
     source: Option<Source>,
@@ -54,19 +57,20 @@ pub struct Share {
 
 impl std::fmt::Debug for Share {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Share").field("bytes", &self.bytes).finish_non_exhaustive()
+        f.debug_struct("Share").field("bytes", &self.0.bytes).finish_non_exhaustive()
     }
 }
 
 impl Share {
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.0.bytes
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        self.budget.give_back(self.bytes, self.source, &self.database);
+        let t = &self.0;
+        t.budget.give_back(t.bytes, t.source, &t.database);
     }
 }
 
@@ -123,7 +127,7 @@ impl Budget {
         if let Some(k) = source {
             *s.sources.entry(k).or_default() += bytes;
         }
-        Some(Share { budget: self.clone(), bytes, source, database: database.clone() })
+        Some(Share(Box::new(Taken { budget: self.clone(), bytes, source, database: database.clone() })))
     }
 
     /// `bytes` as soon as they are free, for `wait` at most.
