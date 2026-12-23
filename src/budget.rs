@@ -1,7 +1,12 @@
 //! What the router holds for clients beyond their connections (fleet-protocol.md "The routers
-//! bound themselves"): Postgres messages held whole, both ways. All of it together stays under a
-//! quarter of the memory limit, one client address (IPv6: its /64) gets a quarter of that, one
-//! database half. Nothing waits for its share without a time limit.
+//! bound themselves"), in two budgets of an eighth of the memory limit each:
+//!
+//! * what passes: Postgres messages held whole, both ways, until they are written out; one
+//!   client address (IPv6: its /64) gets a quarter, one database half;
+//! * what stays: statement definitions (one copy per database) and the names clients give them;
+//!   one address gets a quarter, one database a quarter.
+//!
+//! Nothing waits for its share without a time limit.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -53,6 +58,12 @@ impl std::fmt::Debug for Share {
     }
 }
 
+impl Share {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for Share {
     fn drop(&mut self) {
         self.budget.give_back(self.bytes, self.source, &self.database);
@@ -71,10 +82,15 @@ fn less<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: &K, bytes: us
 impl Budget {
     /// `total` bytes; a quarter of it per source, half per database.
     pub fn new(total: usize) -> Arc<Self> {
+        Self::with_database_share(total, total / 2)
+    }
+
+    /// `total` bytes; a quarter of it per source, `per_database` per database.
+    pub fn with_database_share(total: usize, per_database: usize) -> Arc<Self> {
         Arc::new(Self {
             total,
             per_source: total / 4,
-            per_database: total / 2,
+            per_database,
             state: Mutex::new(State::default()),
             freed: Notify::new(),
         })

@@ -24,8 +24,11 @@ pub struct Router {
     pub waker: Arc<Waker>,
     pub cancels: Arc<CancelRegistry>,
     pub pools: Pools,
-    /// Memory for messages held whole (crate::budget).
+    /// Memory for what passes: messages held whole (crate::budget).
     pub budget: Arc<Budget>,
+    /// Memory for what stays: statement definitions and their names; a database gets a
+    /// quarter.
+    pub stays: Arc<Budget>,
     /// Client connections (authenticated or not).
     pub connections: AtomicUsize,
     /// Client connections by address (crate::budget::Source), those that have one.
@@ -52,6 +55,7 @@ impl Router {
             cancels: Arc::new(CancelRegistry::default()),
             pools: Pools::default(),
             budget: Budget::new(config.buffer_budget_bytes),
+            stays: Budget::with_database_share(config.statement_budget_bytes, config.statement_budget_bytes / 4),
             connections: AtomicUsize::new(0),
             connections_by_source: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),

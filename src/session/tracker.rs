@@ -84,8 +84,12 @@ pub struct ClientState {
     pub max_server_statements: usize,
 }
 
+/// What a client's tracked parameters may take together (`SET search_path` to a few MiB would
+/// otherwise be kept and sent to every server connection it uses).
+pub const MAX_TRACKED_BYTES: usize = 8 << 10;
+
 impl ClientState {
-    fn search_path(&self) -> &[u8] {
+    pub fn search_path(&self) -> &[u8] {
         self.wanted.get("search_path").unwrap_or("").as_bytes()
     }
 }
@@ -100,6 +104,8 @@ pub enum TrackError {
     Server(&'static str),
     /// The client holds too many named statements (answered with `54000`).
     TooManyStatements,
+    /// The client's tracked parameters are over [`MAX_TRACKED_BYTES`] (answered with `54000`).
+    ParamsTooLarge,
 }
 
 impl From<ProtocolError> for TrackError {
@@ -170,6 +176,34 @@ impl Tracker {
         !self.fifo.is_empty()
     }
 
+    /// The responses owed (and synthetic answers queued behind them).
+    pub fn owed(&self) -> usize {
+        self.fifo.len()
+    }
+
+    /// The bytes of the `Parse` that a `Bind` or `Describe` (`body`) would inject first because
+    /// its statement is not on the server connection yet; 0 when nothing would be.
+    pub fn injection(&self, tag: u8, body: &[u8], cs: &ClientState, srv: &ServerState) -> usize {
+        if self.skip_until_sync || !cs.rewrite {
+            return 0;
+        }
+        let name = match tag {
+            frontend::BIND => match parse_bind_head(body) {
+                Ok(head) => head.statement,
+                Err(_) => return 0,
+            },
+            frontend::DESCRIBE => match parse_target(body) {
+                Ok(t) if t.kind == b'S' => t.name,
+                _ => return 0,
+            },
+            _ => return 0,
+        };
+        match cs.statements.get(name) {
+            Some(def) if !name.is_empty() && !srv.statements.contains(&def.id) => def.parse_len(),
+            _ => 0,
+        }
+    }
+
     /// Queues a router-injected simple query (already written to the
     /// server's buffer by the caller).
     pub fn push_internal(&mut self, forward_status: bool) {
@@ -220,6 +254,20 @@ impl Tracker {
         srv: &mut ServerState,
         out: &mut BytesMut,
     ) -> Result<(), TrackError> {
+        self.on_client_with(tag, msg, None, cs, srv, out)
+    }
+
+    /// [`Self::on_client`], with the database's copy of the definition a named `Parse` makes in
+    /// transaction mode (crate::prepared::Definitions); without one it gets its own.
+    pub fn on_client_with(
+        &mut self,
+        tag: u8,
+        msg: &[u8],
+        def: Option<Arc<StmtDef>>,
+        cs: &mut ClientState,
+        srv: &mut ServerState,
+        out: &mut BytesMut,
+    ) -> Result<(), TrackError> {
         let body = &msg[5..];
         if self.skip_until_sync && tag != frontend::SYNC {
             // The server ignores everything until Sync: forward untouched,
@@ -240,7 +288,7 @@ impl Tracker {
                 self.skip_until_sync = false;
                 srv.statements.new_batch();
             }
-            frontend::PARSE => self.client_parse(msg, body, cs, srv, out)?,
+            frontend::PARSE => self.client_parse(msg, body, def, cs, srv, out)?,
             frontend::BIND => {
                 let head = parse_bind_head(body)?;
                 self.in_extended = true;
@@ -372,6 +420,7 @@ impl Tracker {
         &mut self,
         msg: &[u8],
         body: &[u8],
+        def: Option<Arc<StmtDef>>,
         cs: &mut ClientState,
         srv: &mut ServerState,
         out: &mut BytesMut,
@@ -386,7 +435,7 @@ impl Tracker {
         if cs.statements.len() >= cs.max_statements && cs.statements.get(p.name).is_none() {
             return Err(TrackError::TooManyStatements);
         }
-        let def = Arc::new(StmtDef::new(p.query, p.param_types, cs.search_path()));
+        let def = def.unwrap_or_else(|| Arc::new(StmtDef::new(p.query, p.param_types, cs.search_path())));
         let previous = cs.statements.insert(p.name, def.clone());
         let client_undo = Some(ClientUndo { name: p.name.into(), previous });
         if srv.statements.contains(&def.id) {
@@ -458,6 +507,9 @@ impl Tracker {
                 if forward {
                     if let Some(name) = tracked_name(&k) {
                         cs.wanted.set(name, &v);
+                        if cs.wanted.bytes() > MAX_TRACKED_BYTES {
+                            return Err(TrackError::ParamsTooLarge);
+                        }
                     }
                     out.extend_from_slice(msg);
                 }

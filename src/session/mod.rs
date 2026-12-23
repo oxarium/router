@@ -678,6 +678,11 @@ async fn setup<C: ClientIo>(
 
     let mut pump =
         Pump::new(io, cin, cs, mode, router.config.max_message_bytes, router.config.max_held_message, ctl.clone());
+    pump.definitions = Some(pump::DefinitionStore {
+        definitions: pool.definitions.clone(),
+        budget: router.stays.clone(),
+        database: pool.db_ref.clone(),
+    });
     pump.cout = out;
     if let Some(conn) = attached {
         pump.attach(conn);
@@ -774,9 +779,29 @@ async fn run<C: ClientIo>(
                     }
                 }
             }
+            Ok(Event::NeedDefinitionBudget(bytes)) => {
+                match Box::pin(router.stays.take(bytes, None, &pool.db_ref, router.config.queue_timeout)).await {
+                    Some(share) => pump.definition_share = Some(share),
+                    None => {
+                        out_of_budget(pool, bytes);
+                        fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_STATEMENTS).await;
+                        return Ended::Error;
+                    }
+                }
+            }
+            Ok(Event::NeedWriteBudget(bytes)) => {
+                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                    Some(share) => pump.write_budget = Some(share),
+                    None => {
+                        out_of_budget(pool, bytes);
+                        fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_BUDGET).await;
+                        return Ended::Error;
+                    }
+                }
+            }
             Ok(Event::NeedStatementBudget(chunks)) => {
                 for _ in 0..chunks {
-                    match Box::pin(router.budget.take(
+                    match Box::pin(router.stays.take(
                         pump::STATEMENT_CHUNK,
                         source,
                         &pool.db_ref,
@@ -787,8 +812,7 @@ async fn run<C: ClientIo>(
                         Some(share) => pump.statements_budget.push(share),
                         None => {
                             out_of_budget(pool, chunks * pump::STATEMENT_CHUNK);
-                            let message = "out of memory for prepared statements, close some (DEALLOCATE)";
-                            fatal(&mut pump.client, &mut pump.cout, "53200", message).await;
+                            fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_STATEMENTS).await;
                             return Ended::Error;
                         }
                     }
@@ -825,6 +849,14 @@ async fn run<C: ClientIo>(
                 fatal(&mut pump.client, &mut pump.cout, "54000", &message).await;
                 return Ended::Error;
             }
+            Err(PumpError::ParamsTooLarge) => {
+                let message = format!(
+                    "parameters too large: the router keeps at most {} KiB of a client's settings",
+                    tracker::MAX_TRACKED_BYTES >> 10
+                );
+                fatal(&mut pump.client, &mut pump.cout, "54000", &message).await;
+                return Ended::Error;
+            }
             Err(PumpError::TooManyStatements) => {
                 fatal(&mut pump.client, &mut pump.cout, "54000", "too many prepared statements").await;
                 return Ended::Error;
@@ -840,6 +872,7 @@ async fn run<C: ClientIo>(
 }
 
 const OUT_OF_BUDGET: &str = "out of memory for large messages, retry shortly";
+const OUT_OF_STATEMENTS: &str = "out of memory for prepared statements, close some (DEALLOCATE)";
 
 fn out_of_budget(pool: &DbPool, bytes: usize) {
     pool.stats.error();

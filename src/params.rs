@@ -59,6 +59,11 @@ impl ParamMap {
         self.0.len()
     }
 
+    /// What the names and values take.
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -310,6 +310,8 @@ pub struct DbPool {
     /// Woken when a session-mode client gives its slot back.
     session_freed: Notify,
     pub stats: DbStats,
+    /// Its statement definitions, one copy each (transaction mode).
+    pub definitions: Arc<crate::prepared::Definitions>,
 }
 
 impl std::fmt::Debug for DbPool {
@@ -343,6 +345,7 @@ impl DbPool {
             platform,
             session_freed: Notify::new(),
             stats: DbStats::default(),
+            definitions: Arc::default(),
         }
     }
 

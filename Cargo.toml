@@ -83,7 +83,7 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"]
 [dev-dependencies]
 oxarium-router-testkit = { path = "testkit" }
 proptest = { version = "1.9.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "test-util"] }
 tokio-postgres = { version = "0.7.15", default-features = false, features = ["runtime"] }
 
 [profile.release]

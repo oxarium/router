@@ -39,9 +39,12 @@ pub struct Config {
     pub max_connections_per_source: usize,
     /// Largest frontend message after authentication (streamed messages; held ones: below).
     pub max_message_bytes: usize,
-    /// Messages held whole, both ways (`Parse`, server messages that are not rows), shared by
-    /// all clients: a quarter of the limit (crate::budget).
+    /// What passes: messages held whole, both ways (`Parse`, server messages that are not
+    /// rows), until written out; shared by all clients: an eighth of the limit (crate::budget).
     pub buffer_budget_bytes: usize,
+    /// What stays: statement definitions (one copy per database) and clients' names for them:
+    /// an eighth of the limit.
+    pub statement_budget_bytes: usize,
     /// Largest message held whole: [`MAX_HELD_MESSAGE`], or less where a client address's share
     /// of the budget is smaller. Over it: `54000`.
     pub max_held_message: usize,
@@ -261,7 +264,13 @@ impl Config {
         let buffer_budget_bytes = bounded(
             "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES",
             parse(env, "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES")?,
-            memory_bytes / 4,
+            memory_bytes / 8,
+            &mut warnings,
+        );
+        let statement_budget_bytes = bounded(
+            "OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES",
+            parse(env, "OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES")?,
+            memory_bytes / 8,
             &mut warnings,
         );
         let config = Self {
@@ -278,6 +287,7 @@ impl Config {
             max_connections_per_source: (max_client_connections / 4).max(1),
             max_message_bytes: parse(env, "OXARIUM_ROUTER_MAX_MESSAGE_BYTES")?.unwrap_or(64 << 20),
             buffer_budget_bytes,
+            statement_budget_bytes,
             max_held_message: MAX_HELD_MESSAGE.min(buffer_budget_bytes / 4),
             warnings,
             auth_timeout: millis(env, "OXARIUM_ROUTER_AUTH_TIMEOUT_MS", 10_000)?,
@@ -317,6 +327,9 @@ impl Config {
         if self.buffer_budget_bytes < 256 << 10 {
             return Err(ConfigError("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES must be at least 256 KiB".to_owned()));
         }
+        if self.statement_budget_bytes < 256 << 10 {
+            return Err(ConfigError("OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES must be at least 256 KiB".to_owned()));
+        }
         if self.routes_wait_s > 60 {
             return Err(ConfigError("OXARIUM_ROUTER_ROUTES_WAIT_S must be at most 60".to_owned()));
         }
@@ -349,9 +362,10 @@ mod tests {
         assert_eq!(c.hold_timeout, Duration::from_secs(30));
         assert_eq!(c.report_interval, Duration::from_secs(10));
         assert_eq!(c.max_message_bytes, 64 << 20);
-        // 256 MiB: a quarter for held messages, 8 MiB the largest.
+        // 256 MiB: an eighth for what passes, 8 MiB the largest held, an eighth for what stays.
         assert_eq!(c.memory_bytes, 256 << 20);
-        assert_eq!(c.buffer_budget_bytes, 64 << 20);
+        assert_eq!(c.buffer_budget_bytes, 32 << 20);
+        assert_eq!(c.statement_budget_bytes, 32 << 20);
         assert_eq!(c.max_held_message, 8 << 20);
         assert_eq!(c.max_client_connections, (128 << 20) / CONNECTION_COST);
         assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
@@ -410,8 +424,8 @@ mod tests {
             e
         };
         let c = Config::from_env(&env(&[])).unwrap();
-        assert_eq!(c.buffer_budget_bytes, 32 << 20);
-        assert_eq!(c.max_held_message, 8 << 20, "a quarter of the budget per address");
+        assert_eq!(c.buffer_budget_bytes, 16 << 20);
+        assert_eq!(c.max_held_message, 4 << 20, "a quarter of the budget per address");
         assert_eq!(c.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
         // Set by hand: lower stays, higher is lowered with a warning.
         let c = Config::from_env(&env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "100")])).unwrap();
@@ -421,10 +435,10 @@ mod tests {
             ("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES", "268435456"),
         ]))
         .unwrap();
-        assert_eq!(c.buffer_budget_bytes, 32 << 20);
+        assert_eq!(c.buffer_budget_bytes, 16 << 20);
         assert_eq!(c.warnings.len(), 1 + usize::from(c.max_client_connections < 20_000));
         let small = Config::from_env(&env(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432")])).unwrap();
-        assert_eq!(small.max_held_message, 2 << 20);
+        assert_eq!(small.max_held_message, 1 << 20);
         assert!(Config::from_env(&env(&[("OXARIUM_ROUTER_MEMORY_BYTES", "1048576")])).is_err());
     }
 

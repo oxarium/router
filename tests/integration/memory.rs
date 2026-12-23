@@ -52,8 +52,8 @@ async fn first_error(s: &mut tokio::net::TcpStream, wait: Duration) -> Result<St
 pub async fn a_large_bind_streams_and_a_large_parse_is_refused(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(2);
     env.cp.add(db.clone());
-    // 32 MiB: 8 MiB for held messages, 2 MiB per address, so a Parse of 2 MiB at most.
-    let h = env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432")]).await?;
+    // 64 MiB: 8 MiB for held messages, 2 MiB per address, so a Parse of 2 MiB at most.
+    let h = env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "67108864")]).await?;
     let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
     // A named statement (rewritten in transaction mode) bound to 20 MiB: more than the whole budget.
     let stmt = c.prepare("SELECT length($1::bytea)").await.map_err(err("prepare"))?;
@@ -63,7 +63,8 @@ pub async fn a_large_bind_streams_and_a_large_parse_is_refused(env: Arc<Env>) ->
     // Twice at once, on two clients.
     let d = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("second client"))?;
     let stmt_d = d.prepare("SELECT length($1::bytea)").await.map_err(err("prepare"))?;
-    let (a, b) = tokio::join!(c.query_one(&stmt, &[&value]), d.query_one(&stmt_d, &[&value]));
+    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&value];
+    let (a, b) = tokio::join!(c.query_one(&stmt, params), d.query_one(&stmt_d, params));
     a.map_err(err("Bind a"))?;
     b.map_err(err("Bind b"))?;
     // A Parse is held whole: 1 MiB is, 3 MiB is more than the router holds.
@@ -77,18 +78,19 @@ pub async fn a_large_bind_streams_and_a_large_parse_is_refused(env: Arc<Env>) ->
     Ok(())
 }
 
-pub async fn one_address_gets_a_quarter_of_the_connections(env: Arc<Env>) -> TestResult {
+pub async fn one_address_gets_half_then_a_quarter_of_the_connections(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(2);
     env.cp.add(db.clone());
     let h = env.router(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "8")]).await?;
-    // Two connections of one address that never authenticate fill its quarter.
+    // Alone, one address gets half (4), connections that never authenticate included.
     let mut held = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..4 {
         held.push(pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?);
     }
-    let mut third = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?;
-    let code = first_error(&mut third, Duration::from_secs(3)).await?;
-    ensure(code == "53300", format!("a third connection of the address: {code}"))?;
+    // With half in use, a quarter (2), which it has already.
+    let mut fifth = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?;
+    let code = first_error(&mut fifth, Duration::from_secs(3)).await?;
+    ensure(code == "53300", format!("a fifth connection of the address: {code}"))?;
     // Another address is served.
     served_from(&h, 3, &db, &pw["app"]).await?;
     // Its slots come back when its connections end.
@@ -103,7 +105,7 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
     let (db, pw) = env.database(4);
     env.cp.add(db.clone());
     let h =
-        env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "33554432"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
+        env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "67108864"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
     let (keys, login) = (app_keys(&db)?, user("app", &db));
     // One address announces a Parse of its whole share (2 MiB) and sends nothing more.
     let mut a = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a"))?;

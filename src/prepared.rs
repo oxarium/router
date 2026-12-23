@@ -13,9 +13,11 @@
 //!   LRU eviction (statements used by the current batch are never evicted).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use ring::digest;
+
+use crate::budget::Share;
 
 /// Length of a statement id (160 bits of SHA-256).
 pub const ID_LEN: usize = 20;
@@ -25,24 +27,55 @@ pub type StmtId = [u8; ID_LEN];
 pub const NAME_PREFIX: &[u8] = b"oxr_";
 
 /// A statement as the client defined it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StmtDef {
     pub id: StmtId,
     pub query: Box<[u8]>,
     /// Parameter-type block as sent in `Parse` (count word + OIDs).
     pub param_types: Box<[u8]>,
+    /// What its texts take, from the database's budget for what stays (crate::budget), for as
+    /// long as any client of the database has it.
+    pub share: Option<Share>,
+}
+
+impl PartialEq for StmtDef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for StmtDef {}
+
+/// The id of a statement: SHA-256 of its text, its parameter types and the `search_path`, so
+/// equal ids are equal statements.
+pub fn statement_id(query: &[u8], param_types: &[u8], search_path: &[u8]) -> StmtId {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    for part in [query, param_types, search_path] {
+        ctx.update(&(part.len() as u64).to_be_bytes());
+        ctx.update(part);
+    }
+    let mut id = [0u8; ID_LEN];
+    id.copy_from_slice(&ctx.finish().as_ref()[..ID_LEN]);
+    id
 }
 
 impl StmtDef {
     pub fn new(query: &[u8], param_types: &[u8], search_path: &[u8]) -> Self {
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        for part in [query, param_types, search_path] {
-            ctx.update(&(part.len() as u64).to_be_bytes());
-            ctx.update(part);
-        }
-        let mut id = [0u8; ID_LEN];
-        id.copy_from_slice(&ctx.finish().as_ref()[..ID_LEN]);
-        Self { id, query: query.into(), param_types: param_types.into() }
+        Self::with_id(statement_id(query, param_types, search_path), query, param_types, None)
+    }
+
+    pub fn with_id(id: StmtId, query: &[u8], param_types: &[u8], share: Option<Share>) -> Self {
+        Self { id, query: query.into(), param_types: param_types.into(), share }
+    }
+
+    /// What a definition of these texts takes (its share).
+    pub fn cost(query: &[u8], param_types: &[u8]) -> usize {
+        query.len() + param_types.len() + 96
+    }
+
+    /// The length of the `Parse` that prepares it on a server connection.
+    pub fn parse_len(&self) -> usize {
+        1 + 4 + NAME_PREFIX.len() + 2 * ID_LEN + 1 + self.query.len() + 1 + self.param_types.len()
     }
 
     /// The server-side name: `oxr_` + 40 hex digits (44 bytes < NAMEDATALEN).
@@ -62,17 +95,61 @@ pub fn server_name(id: &StmtId) -> [u8; NAME_PREFIX.len() + 2 * ID_LEN] {
     out
 }
 
+/// The statement definitions of one database, one copy each however many clients prepared it
+/// (a client holds an `Arc`; the copy goes when the last one lets go).
+#[derive(Debug, Default)]
+pub struct Definitions {
+    map: Mutex<DefinitionMap>,
+}
+
+#[derive(Debug, Default)]
+struct DefinitionMap {
+    live: HashMap<StmtId, Weak<StmtDef>>,
+    /// The size of `live` after its last sweep of dead entries.
+    swept: usize,
+}
+
+impl Definitions {
+    pub fn get(&self, id: &StmtId) -> Option<Arc<StmtDef>> {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).live.get(id)?.upgrade()
+    }
+
+    /// Keeps `def`, or gives the copy that is already there.
+    pub fn intern(&self, def: StmtDef) -> Arc<StmtDef> {
+        let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = m.live.get(&def.id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if m.live.len() >= 2 * m.swept.max(64) {
+            m.live.retain(|_, w| w.strong_count() > 0);
+            m.swept = m.live.len();
+        }
+        let def = Arc::new(def);
+        m.live.insert(def.id, Arc::downgrade(&def));
+        def
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).live.values().filter(|w| w.strong_count() > 0).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// A client's named statements.
 #[derive(Debug, Default)]
 pub struct ClientStatements {
     map: HashMap<Box<[u8]>, Arc<StmtDef>>,
-    /// What the definitions take, counted in the router's budget (crate::budget).
+    /// What the names take, counted in the router's budget for what stays (crate::budget); the
+    /// definitions are the database's.
     bytes: usize,
 }
 
-/// What a definition under `name` takes: its texts and a little for the map and the `Arc`.
-fn cost(name: &[u8], def: &StmtDef) -> usize {
-    name.len() + def.query.len() + def.param_types.len() + 96
+/// What a name takes: the name and its map entry with the `Arc`.
+fn cost(name: &[u8], _def: &StmtDef) -> usize {
+    name.len() + 64
 }
 
 impl ClientStatements {
@@ -208,18 +285,38 @@ mod tests {
         let mut c = ClientStatements::default();
         let big = Arc::new(StmtDef::new(&[b'x'; 1000], b"\0\0", b""));
         let small = Arc::new(StmtDef::new(b"select 1", b"\0\0", b""));
+        // Names only: the definitions are the database's.
         c.insert(b"a", big.clone());
-        assert_eq!(c.bytes(), 1 + 1000 + 2 + 96);
+        assert_eq!(c.bytes(), 1 + 64);
         let previous = c.insert(b"a", small.clone());
-        assert_eq!(c.bytes(), 1 + 8 + 2 + 96);
+        assert_eq!(c.bytes(), 1 + 64);
         c.restore(b"a", previous);
-        assert_eq!(c.bytes(), 1 + 1000 + 2 + 96);
-        c.insert(b"b", small);
+        assert_eq!(c.bytes(), 1 + 64);
+        c.insert(b"bb", small);
         c.remove(b"a");
         c.restore(b"c", None);
-        assert_eq!(c.bytes(), 1 + 8 + 2 + 96);
+        assert_eq!(c.bytes(), 2 + 64);
         c.clear();
         assert_eq!(c.bytes(), 0);
+    }
+
+    #[test]
+    fn a_database_keeps_one_copy_of_a_definition() {
+        let defs = Definitions::default();
+        let a = defs.intern(StmtDef::new(b"select 1", b"\0\0", b"public"));
+        let b = defs.intern(StmtDef::new(b"select 1", b"\0\0", b"public"));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(defs.get(&a.id).is_some());
+        assert_eq!(defs.len(), 1);
+        let id = a.id;
+        drop((a, b));
+        assert!(defs.get(&id).is_none(), "the copy goes with the last client");
+        assert!(defs.is_empty());
+        // Dead entries are swept as the map grows.
+        for i in 0..1000u32 {
+            drop(defs.intern(StmtDef::new(&i.to_be_bytes(), b"\0\0", b"")));
+        }
+        assert!(defs.map.lock().unwrap().live.len() <= 128);
     }
 
     #[test]

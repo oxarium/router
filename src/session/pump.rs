@@ -20,10 +20,11 @@ use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
 use super::tracker::{ClientState, TrackError, Tracker};
-use crate::budget::Share;
+use crate::budget::{Budget, Share};
 use crate::pool::{KillReason, SessionCtl};
+use crate::prepared::{Definitions, StmtDef, statement_id};
 use crate::protocol::backend::{self, ErrorFields};
-use crate::protocol::frontend::{self, parse_target};
+use crate::protocol::frontend::{self, parse_parse, parse_target};
 use crate::protocol::{ProtocolError, read_header};
 use crate::routes::PoolMode;
 use crate::server::ServerConn;
@@ -64,6 +65,18 @@ fn bind_names_len(body: &[u8]) -> Option<usize> {
     Some(first + 1 + second + 1)
 }
 
+/// Responses a client may have owed to it at once: past this the router stops processing what
+/// it sends (as Postgres does when its output is not read) after a `Flush` to the server, so
+/// that the server sends what it keeps for a `Sync` (no deadlock).
+pub const MAX_OWED: usize = 4096;
+
+/// Where a database keeps its statement definitions, and what they are charged to.
+pub struct DefinitionStore {
+    pub definitions: Arc<Definitions>,
+    pub budget: Arc<Budget>,
+    pub database: Arc<str>,
+}
+
 /// Frontend messages that are always small (`Describe`, `Close`, `Execute`,
 /// `Sync`, `Flush`, `Terminate`, `CopyDone`, `CopyFail`).
 const SMALL_MESSAGE: usize = 64 * 1024;
@@ -83,8 +96,13 @@ pub enum Event {
     NeedServerBudget(usize),
     /// A client message that holds budget did not arrive in time.
     Stalled,
-    /// The client's statement definitions need this many more [`STATEMENT_CHUNK`]s of budget.
+    /// The client's statement names need this many more [`STATEMENT_CHUNK`]s of budget.
     NeedStatementBudget(usize),
+    /// A new statement definition of the database needs this much of what stays.
+    NeedDefinitionBudget(usize),
+    /// The router is about to write this much of its own to the server (a definition prepared
+    /// again for a `Bind`) and needs budget for it until it is written.
+    NeedWriteBudget(usize),
     /// The client closed the connection or sent `Terminate`.
     ClientGone,
     /// The server connection failed.
@@ -102,6 +120,8 @@ pub enum PumpError {
     TooManyStatements,
     /// A client message that must be held whole is larger than the router holds.
     TooLarge,
+    /// The client's tracked parameters are too large.
+    ParamsTooLarge,
 }
 
 impl From<TrackError> for PumpError {
@@ -110,6 +130,7 @@ impl From<TrackError> for PumpError {
             TrackError::Client(p) => Self::Client(p),
             TrackError::Server(m) => Self::Server(m),
             TrackError::TooManyStatements => Self::TooManyStatements,
+            TrackError::ParamsTooLarge => Self::ParamsTooLarge,
         }
     }
 }
@@ -144,10 +165,22 @@ pub struct Pump<C> {
     /// The budget of the client message being received whole, and until when it must be in.
     pub budget: Option<Share>,
     hold_timer: Option<Pin<Box<Sleep>>>,
+    /// The length of the client message being received whole with [`Self::budget`].
+    held_total: usize,
     /// The budget of the server message being received whole.
     pub server_budget: Option<Share>,
-    /// The budget of the client's statement definitions (transaction mode), in chunks.
+    /// The budget of the client's statement names (transaction mode), in chunks.
     pub statements_budget: Vec<Share>,
+    /// The database's statement definitions (transaction mode).
+    pub definitions: Option<DefinitionStore>,
+    /// A share for the next new definition, taken while the pump waited.
+    pub definition_share: Option<Share>,
+    /// A share for what the router writes of its own for the next message.
+    pub write_budget: Option<Share>,
+    /// Shares of what is in the server's write buffer, kept until it is below [`HIGH_WATER`].
+    writing: Vec<Share>,
+    /// A `Flush` was sent because [`MAX_OWED`] was reached.
+    owed_flush: bool,
     max_message: usize,
     max_held: usize,
     /// Bytes of the current client message still to pass through.
@@ -190,8 +223,14 @@ impl<C: ClientIo> Pump<C> {
             mode,
             budget: None,
             hold_timer: None,
+            held_total: 0,
             server_budget: None,
             statements_budget: Vec::new(),
+            definitions: None,
+            definition_share: None,
+            write_budget: None,
+            writing: Vec::new(),
+            owed_flush: false,
             max_message,
             max_held,
             c_stream_left: 0,
@@ -233,12 +272,16 @@ impl<C: ClientIo> Pump<C> {
     pub fn hold(&mut self, share: Share, bytes: usize) {
         let within = Duration::from_secs(10) + Duration::from_millis((bytes >> 10) as u64);
         self.budget = Some(share);
+        self.held_total = bytes;
         self.hold_timer = Some(Box::pin(tokio::time::sleep(within)));
     }
 
-    fn held(&mut self) {
-        self.budget = None;
-        self.hold_timer = None;
+    /// How much of the client's input may wait in `cin`: a message held whole with its share,
+    /// otherwise a small message (or a `Bind`'s names); what streams passes [`HIGH_WATER`] at
+    /// a time, so a server that reads slowly does not make `cin` grow.
+    fn cin_limit(&self) -> usize {
+        let small = MAX_BIND_NAMES + 6;
+        if self.budget.is_some() { self.held_total.max(small) } else { small }
     }
 
     /// The chunks of budget the statement definitions need beyond those they have; gives back
@@ -301,6 +344,9 @@ impl<C: ClientIo> Pump<C> {
                     Poll::Pending => {}
                 }
             }
+            if !self.writing.is_empty() && self.server.as_ref().is_none_or(|s| s.state.wbuf.len() < HIGH_WATER) {
+                self.writing.clear();
+            }
 
             // 3. Bytes from the server.
             if self.cout.len() < HIGH_WATER
@@ -322,8 +368,11 @@ impl<C: ClientIo> Pump<C> {
             }
 
             // 4. Bytes from the client.
+            // Not while the client does not read what it is owed (the router's answers go to
+            // `cout` too), nor past MAX_OWED.
             let server_room = self.server.as_ref().is_none_or(|s| s.state.wbuf.len() < HIGH_WATER);
-            if server_room && self.cin.len() < self.max_message + 5 {
+            let client_room = self.cout.len() < HIGH_WATER && self.tracker.owed() < MAX_OWED;
+            if server_room && client_room && self.cin.len() < self.cin_limit() {
                 let ready = if self.cin.capacity() == 0 {
                     match self.client.poll_read_ready(cx) {
                         Poll::Ready(Ok(())) => true,
@@ -361,6 +410,41 @@ impl<C: ClientIo> Pump<C> {
                 return Poll::Pending;
             }
         }
+    }
+
+    /// The database's copy of the definition a named `Parse` in transaction mode makes:
+    /// `Ok(None)` when it makes none or there is no store, `Err(bytes)` when a new one needs
+    /// this much of what stays first.
+    fn definition(
+        store: Option<&DefinitionStore>,
+        spare: &mut Option<Share>,
+        cs: &ClientState,
+        skipping: bool,
+        tag: u8,
+        body: &[u8],
+    ) -> Result<Result<Option<Arc<StmtDef>>, usize>, PumpError> {
+        if tag != frontend::PARSE || !cs.rewrite || skipping {
+            return Ok(Ok(None));
+        }
+        let Some(store) = store else { return Ok(Ok(None)) };
+        let p = parse_parse(body).map_err(PumpError::Client)?;
+        if p.name.is_empty() {
+            return Ok(Ok(None));
+        }
+        let id = statement_id(p.query, p.param_types, cs.search_path());
+        if let Some(def) = store.definitions.get(&id) {
+            *spare = None;
+            return Ok(Ok(Some(def)));
+        }
+        let bytes = StmtDef::cost(p.query, p.param_types);
+        let share = match spare.take() {
+            Some(share) if share.bytes() >= bytes => share,
+            _ => match store.budget.try_take(bytes, None, &store.database) {
+                Some(share) => share,
+                None => return Ok(Err(bytes)),
+            },
+        };
+        Ok(Ok(Some(store.definitions.intern(StmtDef::with_id(id, p.query, p.param_types, Some(share))))))
     }
 
     /// Frees buffers an idle client does not need.
@@ -413,6 +497,20 @@ impl<C: ClientIo> Pump<C> {
                 self.progress = true;
                 continue;
             }
+            if self.cout.len() >= HIGH_WATER {
+                return Ok(None);
+            }
+            if self.tracker.owed() >= MAX_OWED {
+                if !self.owed_flush
+                    && let Some(s) = self.server.as_mut()
+                {
+                    s.state.wbuf.extend_from_slice(&[frontend::FLUSH, 0, 0, 0, 4]);
+                    self.owed_flush = true;
+                    self.progress = true;
+                }
+                return Ok(None);
+            }
+            self.owed_flush = false;
             let Some(h) = read_header(&self.cin, self.max_message).map_err(PumpError::Client)? else {
                 return Ok(None);
             };
@@ -518,12 +616,17 @@ impl<C: ClientIo> Pump<C> {
                         }
                         return Ok(None);
                     };
+                    let inject = self.tracker.injection(h.tag, &self.cin[5..5 + names], &self.cs, &s.state);
+                    if inject > STREAM_THRESHOLD && self.write_budget.is_none() {
+                        return Ok(Some(Event::NeedWriteBudget(inject)));
+                    }
                     self.tracker.on_client_bind_head(
                         &self.cin[5..5 + names],
                         h.body_len,
                         &mut self.cs,
                         &mut s.state,
                     )?;
+                    self.writing.extend(self.write_budget.take());
                     self.cin.advance(5 + names);
                     self.c_stream_left = h.body_len - names;
                     self.progress = true;
@@ -544,9 +647,30 @@ impl<C: ClientIo> Pump<C> {
                 self.cin.reserve(total - self.cin.len());
                 return Ok(None);
             }
+            let inject = self.tracker.injection(h.tag, &self.cin[5..total], &self.cs, &s.state);
+            if inject > STREAM_THRESHOLD && self.write_budget.is_none() {
+                return Ok(Some(Event::NeedWriteBudget(inject)));
+            }
+            let def = match Self::definition(
+                self.definitions.as_ref(),
+                &mut self.definition_share,
+                &self.cs,
+                self.tracker.skipping(),
+                h.tag,
+                &self.cin[5..total],
+            )? {
+                Ok(def) => def,
+                Err(bytes) => return Ok(Some(Event::NeedDefinitionBudget(bytes))),
+            };
+            let Some(s) = self.server.as_mut() else { return Ok(None) };
             let msg = self.cin.split_to(total);
-            self.tracker.on_client(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
-            self.held();
+            self.tracker.on_client_with(h.tag, &msg, def, &mut self.cs, &mut s.state, &mut self.cout)?;
+            // The message's share stays until what it became is written out (or dropped): the
+            // definition has its own by now.
+            self.hold_timer = None;
+            self.held_total = 0;
+            self.writing.extend(self.budget.take());
+            self.writing.extend(self.write_budget.take());
             self.progress = true;
         }
     }

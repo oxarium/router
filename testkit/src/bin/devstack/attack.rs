@@ -146,21 +146,30 @@ async fn probes(addr: SocketAddr, db: DbSpec, pw: String, large: bool, during: D
     out
 }
 
+/// A Postgres error with its code.
+fn pg(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => format!("{} {}", d.code().code(), d.message()),
+        None => e.to_string(),
+    }
+}
+
 async fn probe(addr: SocketAddr, db: &DbSpec, pw: &str, large: bool) -> Result<(), String> {
     let s = pgraw::connect_from(CLIENT, addr).await.map_err(|e| format!("connect: {e}"))?;
     let mut c = tokio_postgres::Config::new();
     c.user(format!("app.{}", db.db_ref)).password(pw).dbname("main");
-    let (client, conn) = c.connect_raw(s, NoTls).await.map_err(|e| format!("login: {e}"))?;
+    let (client, conn) = c.connect_raw(s, NoTls).await.map_err(|e| format!("login: {}", pg(&e)))?;
     let task = tokio::spawn(conn);
-    client.simple_query("SELECT 1").await.map_err(|e| format!("SELECT 1: {e}"))?;
+    client.simple_query("SELECT 1").await.map_err(|e| format!("SELECT 1: {}", pg(&e)))?;
     if large {
         let text = "x".repeat(256 << 10);
-        let row = client.query_one("SELECT length($1::text)", &[&text]).await.map_err(|e| format!("Bind: {e}"))?;
+        let row =
+            client.query_one("SELECT length($1::text)", &[&text]).await.map_err(|e| format!("Bind: {}", pg(&e)))?;
         if usize::try_from(row.get::<_, i32>(0)).ok() != Some(text.len()) {
             return Err("Bind: wrong length".into());
         }
         let q = format!("SELECT length('{text}')");
-        client.query_one(q.as_str(), &[]).await.map_err(|e| format!("Parse: {e}"))?;
+        client.query_one(q.as_str(), &[]).await.map_err(|e| format!("Parse: {}", pg(&e)))?;
     }
     drop(client);
     let _ = task.await;
@@ -296,6 +305,9 @@ async fn unauth(addr: SocketAddr, user: &str, end: Instant) -> String {
                 let _ = tokio::time::timeout(left, async { while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {} })
                     .await;
                 open.fetch_sub(1, Ordering::Relaxed);
+                // Closed (refused, or the authentication timeout): again in a while. Without a
+                // pause this is a SYN flood, which no cap of the router's can answer.
+                tokio::time::sleep(Duration::from_millis(5_000 + u64::from(i % 1_000))).await;
             }
         }));
     }
@@ -309,10 +321,11 @@ async fn unauth(addr: SocketAddr, user: &str, end: Instant) -> String {
     )
 }
 
-/// What one connection costs: 2 000 authenticated idle connections (after one query each), then
-/// 2 000 that sent a startup message and nothing more, from 200 addresses.
+/// What one connection costs: 1 000 authenticated idle connections (after one query each), then
+/// 1 000 that sent a startup message and nothing more, from 200 addresses (within the caps at
+/// 128 MiB).
 async fn cost(stack: &Stack, target: &DbSpec, keys: &Keys) -> String {
-    const N: usize = 2_000;
+    const N: usize = 1_000;
     let settle = || tokio::time::sleep(Duration::from_secs(3));
     let current = || stack.memory().map_or(0, |m| m.current);
     settle().await;
