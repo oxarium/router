@@ -1,4 +1,5 @@
-//! TCP keepalive and user timeout on client and server sockets.
+//! TCP keepalive and user timeout on client and server sockets, and what the kernel keeps
+//! unsent for a client.
 //!
 //! Without them a client that vanished behind a NAT, or an upstream whose
 //! host froze, holds its slot (one of a database's 200 clients, or one of
@@ -17,6 +18,10 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const KEEPALIVE_COUNT: u32 = 6;
 /// Upstream sockets only: a client may legitimately be slow to read.
 pub const SERVER_USER_TIMEOUT_MS: u32 = 30_000;
+/// What the kernel keeps unsent for a client (`TCP_NOTSENT_LOWAT`). Without it the send buffer of
+/// a client that read fast and then stopped grows to `tcp_wmem`'s 4 MiB, charged to the router's
+/// container where no budget of its own sees it; what is under way is not bounded by it.
+pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
 
 fn keepalive(fd: impl AsFd) -> rustix::io::Result<()> {
     sockopt::set_socket_keepalive(&fd, true)?;
@@ -29,6 +34,9 @@ fn keepalive(fd: impl AsFd) -> rustix::io::Result<()> {
 pub fn client(stream: &tokio::net::TcpStream) {
     if let Err(e) = keepalive(stream) {
         tracing::debug!(error = %e, "cannot set TCP keepalive on a client socket");
+    }
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
+        tracing::warn!(error = %e, "cannot bound what the kernel keeps unsent for a client");
     }
 }
 
@@ -59,5 +67,6 @@ mod tests {
         }
         assert_eq!(sockopt::tcp_user_timeout(&s).unwrap(), SERVER_USER_TIMEOUT_MS);
         assert_eq!(sockopt::tcp_user_timeout(&c).unwrap(), 0);
+        assert_eq!(socket2::SockRef::from(&c).tcp_notsent_lowat().unwrap(), CLIENT_NOTSENT_LOWAT);
     }
 }
