@@ -48,6 +48,11 @@ pub async fn run(args: &Args) -> bool {
         "definitions",
         "unread",
         "search-path",
+        "names",
+        "waiting",
+        "unanswered",
+        "left",
+        "stalled",
     ];
     let scenarios: Vec<String> = match args.string("scenario").as_deref() {
         None | Some("all") => all.iter().map(|s| (*s).to_owned()).collect(),
@@ -60,9 +65,11 @@ pub async fn run(args: &Args) -> bool {
         let mut stack = Stack::start(args, &["-c", "max_connections=200"]).await;
         let (victim, victim_pw) = stack.database(5);
         // The attackers' databases let many clients in: the caps under test are the router's.
-        let targets: Vec<DbSpec> = (0..4)
+        // stalled: a server connection for each of its 64 clients.
+        let pool = if name == "stalled" { 16 } else { 5 };
+        let targets: Vec<DbSpec> = (0..5)
             .map(|_| {
-                let (mut t, _) = stack.database(5);
+                let (mut t, _) = stack.database(pool);
                 t.max_clients = 5_000;
                 t
             })
@@ -84,14 +91,24 @@ pub async fn run(args: &Args) -> bool {
             })
             .collect();
         // The cgroup goes with a container that dies: its peak is sampled meanwhile.
+        // The largest anon and sock seen, and the peak of a container that dies with its cgroup.
+        let seen = Arc::new(std::sync::Mutex::new(Memory::default()));
         let sampler = stack.cgroup().map(|dir| {
+            let seen = seen.clone();
             tokio::spawn(async move {
-                let mut seen = Memory::default();
                 while let Some(m) = Memory::of(&dir) {
-                    seen = Memory { current: m.current, peak: seen.peak.max(m.peak), oom_kills: m.oom_kills };
+                    {
+                        let mut s = seen.lock().unwrap();
+                        *s = Memory {
+                            current: m.current,
+                            peak: s.peak.max(m.peak),
+                            oom_kills: m.oom_kills,
+                            anon: s.anon.max(m.anon),
+                            sock: s.sock.max(m.sock),
+                        };
+                    }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                seen
             })
         });
         let probe = tokio::spawn(probes(addr, victim.clone(), victim_pw.clone(), name != "unauth", seconds));
@@ -106,8 +123,13 @@ pub async fn run(args: &Args) -> bool {
             "parse-behind" => held::parse_behind(addr, tenants[0].clone(), started + seconds).await,
             "bind-prepared" => held::bind_prepared(addr, tenants[0].clone(), started + seconds).await,
             "definitions" => held::definitions(addr, tenants[0].clone(), tenants[1].clone(), started + seconds).await,
-            "unread" => held::unread(addr, tenants.clone(), started + seconds).await,
+            "unread" => held::unread(addr, tenants[..4].to_vec(), started + seconds).await,
             "search-path" => held::search_path(addr, tenants[0].clone(), started + seconds).await,
+            "names" => held::names(addr, tenants[0].clone(), started + seconds).await,
+            "waiting" => held::waiting(addr, tenants[0].clone(), started + seconds).await,
+            "unanswered" => held::unanswered(addr, tenants[0].clone(), started + seconds).await,
+            "left" => held::left_behind(addr, tenants.clone(), started + seconds).await,
+            "stalled" => held::stalled(addr, tenants[..4].to_vec(), started + seconds).await,
             other => {
                 eprintln!("unknown scenario {other}");
                 passed = false;
@@ -116,13 +138,15 @@ pub async fn run(args: &Args) -> bool {
         };
         let probes = probe.await.unwrap_or_default();
         let alive = stack.alive() && stack.health().await.is_some();
-        let memory = match (stack.memory(), sampler) {
-            (Some(m), Some(s)) => {
-                s.abort();
-                m
+        if let Some(s) = sampler {
+            s.abort();
+        }
+        let seen = *seen.lock().unwrap();
+        let memory = match stack.memory() {
+            Some(m) => {
+                Memory { peak: m.peak.max(seen.peak), anon: m.anon.max(seen.anon), sock: m.sock.max(seen.sock), ..m }
             }
-            (None, Some(s)) => s.await.unwrap_or_default(),
-            (m, None) => m.unwrap_or_default(),
+            None => seen,
         };
         let note = if alive { note } else { format!("{note} | ended: {}", stack.ended().unwrap_or_default()) };
         let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
@@ -137,7 +161,7 @@ fn report(name: &str, ok: bool, p: &Probes, alive: bool, m: Memory, limit_mb: u6
     let mut lat = p.latencies_ms.clone();
     lat.sort_by(f64::total_cmp);
     println!(
-        "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {} , peak {:.1} of {limit_mb} MiB, oom kills {} | {note}",
+        "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {} , peak {:.1} of {limit_mb} MiB (anon {:.1}, sock {:.1}), oom kills {} | {note}",
         if ok { "PASS" } else { "FAIL" },
         p.ok,
         p.failed.len(),
@@ -145,6 +169,8 @@ fn report(name: &str, ok: bool, p: &Probes, alive: bool, m: Memory, limit_mb: u6
         super::percentile(&lat, 0.99),
         if alive { "alive" } else { "DEAD" },
         m.peak as f64 / MIB,
+        m.anon as f64 / MIB,
+        m.sock as f64 / MIB,
         m.oom_kills,
     );
     for f in p.failed.iter().take(5) {
@@ -386,6 +412,17 @@ async fn cost(stack: &Stack, target: &DbSpec, keys: &Keys) -> String {
     }
     settle().await;
     let authenticated = current();
+    // 8 KiB of a Query in each (all but its last byte): what a connection holds without a share.
+    let mut partial = pgraw::message(b'Q', format!("SELECT 1 /* {} */\0", "p".repeat(8192 - 20)).as_bytes());
+    partial.truncate(8191);
+    let mut filled = 0;
+    for s in &mut held {
+        if s.write_all(&partial).await.is_ok() {
+            filled += 1;
+        }
+    }
+    settle().await;
+    let with_input = current();
     let startup = pgraw::startup(&user, "main");
     let mut waiting = Vec::new();
     for i in 0..N {
@@ -397,12 +434,13 @@ async fn cost(stack: &Stack, target: &DbSpec, keys: &Keys) -> String {
     }
     // Within the router's authentication timeout (10 s).
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let unauthenticated = current();
+    let unauthenticated = current().saturating_sub(with_input.saturating_sub(authenticated));
     let kib = |delta: u64, n: usize| delta as f64 / 1024.0 / n.max(1) as f64;
     format!(
-        "per connection: {:.1} KiB authenticated and idle ({} held), {:.1} KiB waiting for authentication ({}); base {:.1} MiB",
+        "per connection: {:.1} KiB authenticated and idle ({} held), {:.1} KiB more with 8 KiB of a message in ({filled}), {:.1} KiB waiting for authentication ({}); base {:.1} MiB",
         kib(authenticated.saturating_sub(base), held.len()),
         held.len(),
+        kib(with_input.saturating_sub(authenticated), filled),
         kib(unauthenticated.saturating_sub(authenticated), waiting.len()),
         waiting.len(),
         base as f64 / MIB,

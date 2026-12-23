@@ -8,7 +8,12 @@
 //!   of a pool (the router prepares it again on each);
 //! - `definitions`: two databases fill the statement definitions;
 //! - `unread`: results nobody reads on every server connection of four databases;
-//! - `search-path`: `SET search_path` of 8 MiB on 200 connections.
+//! - `search-path`: `SET search_path` of 8 MiB on 200 connections;
+//! - `names`: `Close`s and `Parse`s with 60 KiB names behind `pg_sleep(60)`;
+//! - `waiting`: 1 600 connections with a 60 KiB `Query` waiting for a server;
+//! - `unanswered`: 1 600 connections that do not read a 60 KiB answer;
+//! - `left`: 40 000 definitions prepared and left, in five databases one after the other;
+//! - `stalled`: 64 connections from two addresses read 16 MiB of a large answer and stop.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -18,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use oxarium_router_testkit::pgraw;
 use oxarium_router_testkit::routes::Keys;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::{ATTACKER, left};
@@ -277,4 +282,154 @@ pub async fn search_path(addr: SocketAddr, t: Arc<Tenant>, end: Instant) -> Stri
     })
     .await;
     format!("SET search_path of 8 MiB on 200 connections: {}", tally.line())
+}
+
+/// Every connection of the pool runs `pg_sleep(60)`; behind it, `Close`s and `Parse`s of
+/// statements with 60 KiB names (Postgres keeps 63 bytes of a name).
+pub async fn names(addr: SocketAddr, t: Arc<Tenant>, end: Instant) -> String {
+    let long = |i: usize| format!("{i:08}{}", "n".repeat(60 << 10));
+    let mut batch = Vec::new();
+    for i in 0..16 {
+        let mut close = vec![b'S'];
+        close.extend_from_slice(long(i).as_bytes());
+        close.push(0);
+        batch.extend_from_slice(&pgraw::message(b'C', &close));
+        batch.extend_from_slice(&pgraw::parse(&long(i + 16), "SELECT 1"));
+    }
+    let batch = Arc::new(batch);
+    let tally = swarm(5, end, move |_| {
+        let (t, batch) = (t.clone(), batch.clone());
+        async move { behind_sleep(addr, &t, &batch, end).await }
+    })
+    .await;
+    format!("60 KiB names in Close and Parse behind pg_sleep(60): {}", tally.line())
+}
+
+/// The pool is busy with `pg_sleep(60)`; 1 600 connections from two addresses each send a
+/// 60 KiB `Query` that waits for a server.
+pub async fn waiting(addr: SocketAddr, t: Arc<Tenant>, end: Instant) -> String {
+    let busy = {
+        let t = t.clone();
+        tokio::spawn(async move {
+            swarm(5, end, move |_| {
+                let t = t.clone();
+                async move {
+                    let mut s = session_from(ATTACKER, addr, &t).await?;
+                    let w = |e: std::io::Error| format!("write: {}", e.kind());
+                    s.write_all(&pgraw::message(b'Q', b"SELECT pg_sleep(60)\0")).await.map_err(w)?;
+                    tokio::time::sleep(left(end)).await;
+                    Ok(())
+                }
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let query = format!("SELECT 1 /* {} */\0", "q".repeat(60 << 10));
+    let query = Arc::new(pgraw::message(b'Q', query.as_bytes()));
+    let tally = swarm(1_600, end, move |i| {
+        let (t, query) = (t.clone(), query.clone());
+        async move {
+            let from = if i % 2 == 0 { ATTACKER } else { ATTACKER_B };
+            let mut s = session_from(from, addr, &t).await?;
+            s.write_all(&query).await.map_err(|e| format!("write: {}", e.kind()))?;
+            // The answer (or the refusal) when a server comes, or none until the end.
+            match tokio::time::timeout(left(end), pgraw::read_message(&mut s)).await {
+                Err(_) => Ok(()),
+                Ok(Ok((b'E', body))) => Err(pgraw::error_code(&body)),
+                Ok(Ok(_)) => Err("answered".into()),
+                Ok(Err(e)) => Err(e),
+            }
+        }
+    })
+    .await;
+    let _ = busy.await;
+    format!("1 600 connections with a 60 KiB Query waiting for a server: {}", tally.line())
+}
+
+/// 1 600 connections from two addresses with a small receive buffer each ask for a 60 KiB
+/// answer and never read it.
+pub async fn unanswered(addr: SocketAddr, t: Arc<Tenant>, end: Instant) -> String {
+    let query = Arc::new(pgraw::message(b'Q', b"SELECT repeat('x', 61440)\0"));
+    let tally = swarm(1_600, end, move |i| {
+        let (t, query) = (t.clone(), query.clone());
+        async move {
+            let from = if i % 2 == 0 { ATTACKER } else { ATTACKER_B };
+            let mut s = pgraw::connect_small_from(from, addr, 4096).await.map_err(|e| format!("connect: {e}"))?;
+            pgraw::login(&mut s, &t.user, &t.keys).await.map_err(|e| format!("login: {e}"))?;
+            s.write_all(&query).await.map_err(|e| format!("write: {}", e.kind()))?;
+            tokio::time::sleep(left(end)).await;
+            Ok(())
+        }
+    })
+    .await;
+    format!("1 600 connections not reading a 60 KiB answer: {}", tally.line())
+}
+
+/// Five databases one after the other: 40 sessions each prepare 1 000 distinct statements
+/// and leave. What stays after them is what the definitions keep.
+pub async fn left_behind(addr: SocketAddr, tenants: Vec<Arc<Tenant>>, end: Instant) -> String {
+    let mut lines = Vec::new();
+    for (n, t) in tenants.iter().enumerate() {
+        let tally = Tally::default();
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let (t, tally) = (t.clone(), tally.clone());
+            tasks.push(tokio::spawn(async move {
+                let round = async {
+                    let mut s = session_from(ATTACKER, addr, &t).await?;
+                    let mut batch = Vec::new();
+                    for j in 0..1_000 {
+                        batch.extend_from_slice(&pgraw::parse(&format!("s{j}"), &format!("SELECT {}", i * 1_000 + j)));
+                    }
+                    batch.extend_from_slice(&pgraw::message(b'S', &[]));
+                    s.write_all(&batch).await.map_err(|e| format!("write: {}", e.kind()))?;
+                    match pgraw::until_ready(&mut s, Duration::from_secs(20)).await? {
+                        None => Ok(()),
+                        Some(code) => Err(code),
+                    }
+                };
+                match round.await {
+                    Ok(()) => tally.add("prepared 1 000 and left".into()),
+                    Err(e) => tally.add(e),
+                }
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        lines.push(format!("database {}: {}", n + 1, tally.line()));
+        if Instant::now() >= end {
+            break;
+        }
+    }
+    tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+    format!("40 000 definitions prepared and left per database: {}", lines.join("; "))
+}
+
+/// 64 connections from two addresses each read 16 MiB of a 64 MiB answer and stop reading.
+pub async fn stalled(addr: SocketAddr, tenants: Vec<Arc<Tenant>>, end: Instant) -> String {
+    let query = Arc::new(pgraw::message(b'Q', b"SELECT repeat('x', 1048576) FROM generate_series(1, 64)\0"));
+    let tally = swarm(64, end, move |i| {
+        let (t, query) = (tenants[i % tenants.len()].clone(), query.clone());
+        async move {
+            let from = if i % 2 == 0 { ATTACKER } else { ATTACKER_B };
+            let mut s = session_from(from, addr, &t).await?;
+            s.write_all(&query).await.map_err(|e| format!("write: {}", e.kind()))?;
+            let mut buf = vec![0u8; 64 << 10];
+            let mut read = 0usize;
+            while read < 16 << 20 {
+                match tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
+                    Ok(Ok(0)) => return Err("closed while reading".into()),
+                    Ok(Ok(n)) => read += n,
+                    Ok(Err(e)) => return Err(format!("read: {}", e.kind())),
+                    Err(_) => return Err("no answer within 10 s".into()),
+                }
+            }
+            tokio::time::sleep(left(end)).await;
+            Ok(())
+        }
+    })
+    .await;
+    format!("64 connections read 16 MiB of a 64 MiB answer and stop: {}", tally.line())
 }

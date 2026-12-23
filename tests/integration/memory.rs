@@ -132,3 +132,43 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
     h.stop().await;
     Ok(())
 }
+
+/// A statement name Postgres cuts after 63 bytes (NAMEDATALEN - 1) without an error; the router
+/// cuts it where it reads it, so a name of 64 KiB is not kept for every owed message.
+pub async fn statement_names_are_cut_where_postgres_cuts_them(env: Arc<Env>) -> TestResult {
+    let (db, _) = env.database(2);
+    let (mut session_db, _) = env.database(2);
+    session_db.mode = "session";
+    env.cp.add(db.clone());
+    env.cp.add(session_db.clone());
+    let h = env.router(&[]).await?;
+    let prefix = "n".repeat(63);
+    let bind = |name: &str| {
+        let mut body = vec![0u8];
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        let mut m = pgraw::message(b'B', &body);
+        m.extend_from_slice(&pgraw::execute_sync());
+        m
+    };
+    // Session mode: what Postgres does; transaction mode: what the router does.
+    for (spec, what) in [(&session_db, "Postgres"), (&db, "the router")] {
+        let mut s = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?;
+        pgraw::login(&mut s, &user("app", spec), &app_keys(spec)?).await?;
+        let w = |e: std::io::Error| format!("write: {e}");
+        s.write_all(&pgraw::parse(&format!("{prefix}a"), "SELECT 1")).await.map_err(w)?;
+        s.write_all(&pgraw::message(b'S', &[])).await.map_err(w)?;
+        let parsed = pgraw::until_ready(&mut s, Duration::from_secs(5)).await?;
+        ensure(parsed.is_none(), format!("{what}: Parse of a 64-byte name: {parsed:?}"))?;
+        // Equal in the first 63 bytes: the same statement.
+        s.write_all(&bind(&format!("{prefix}b-and-more-after-byte-63"))).await.map_err(w)?;
+        let same = pgraw::until_ready(&mut s, Duration::from_secs(5)).await?;
+        ensure(same.is_none(), format!("{what}: a name equal in its first 63 bytes: {same:?}"))?;
+        // Different within them: another one, which does not exist.
+        s.write_all(&bind(&format!("{}xa", "n".repeat(61)))).await.map_err(w)?;
+        let other = pgraw::until_ready(&mut s, Duration::from_secs(5)).await?;
+        ensure(other.as_deref() == Some("26000"), format!("{what}: a name different within 63 bytes: {other:?}"))?;
+    }
+    h.stop().await;
+    Ok(())
+}

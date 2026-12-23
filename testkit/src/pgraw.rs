@@ -21,6 +21,15 @@ pub async fn connect_from(local: IpAddr, addr: SocketAddr) -> std::io::Result<Tc
     socket.connect(addr).await
 }
 
+/// [`connect_from`] with a small receive buffer of the client's own (the kernel's at least
+/// doubles it): what the router sends is then held by the router, not by this socket.
+pub async fn connect_small_from(local: IpAddr, addr: SocketAddr, receive_buffer: u32) -> std::io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    socket.set_recv_buffer_size(receive_buffer)?;
+    socket.bind(SocketAddr::new(local, 0))?;
+    socket.connect(addr).await
+}
+
 /// The startup message (protocol 3.0).
 pub fn startup(user: &str, database: &str) -> Vec<u8> {
     let mut body = 196_608u32.to_be_bytes().to_vec();

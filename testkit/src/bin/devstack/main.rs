@@ -315,6 +315,10 @@ struct Memory {
     current: u64,
     peak: u64,
     oom_kills: u64,
+    /// `anon` and `sock` of `memory.stat`: the process's own memory and the kernel's socket
+    /// buffers charged to the container (in a sample of the peaks: the largest seen).
+    anon: u64,
+    sock: u64,
 }
 
 impl Memory {
@@ -326,7 +330,17 @@ impl Memory {
             .find_map(|l| l.strip_prefix("oom_kill "))
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
-        Some(Self { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+        let stat = read("memory.stat").unwrap_or_default();
+        let field = |name: &str| {
+            stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(0)
+        };
+        Some(Self {
+            current: number("memory.current"),
+            peak: number("memory.peak"),
+            oom_kills,
+            anon: field("anon"),
+            sock: field("sock"),
+        })
     }
 }
 
