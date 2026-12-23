@@ -33,7 +33,9 @@ pub struct Config {
     /// The memory limit the router must stay under (`OXARIUM_ROUTER_MEMORY_BYTES`, from the
     /// workload's `resources.memory_bytes`); the caps below follow from it.
     pub memory_bytes: usize,
-    /// All client connections, authenticated or not: half of the limit at [`CONNECTION_COST`].
+    /// All client connections, authenticated or not: half of the limit at [`CONNECTION_COST`],
+    /// and no more than the kernel can hold [`KERNEL_RECEIVE_PER_CONNECTION`] for within half of
+    /// the second value of `net.ipv4.tcp_mem` ([`Env::tcp_mem_pressure_bytes`]).
     pub max_client_connections: usize,
     /// Connections of one client address (IPv6: its /64): a quarter of all.
     pub max_connections_per_source: usize,
@@ -69,11 +71,17 @@ pub struct Config {
 
 /// What one client connection costs the router, kernel socket buffers included (they are
 /// charged to its container), measured with `devstack attack --scenario cost` on the release
-/// binary at 128 MiB, 2 000 of each: 8.0 KiB authenticated and idle, 9.9 KiB waiting for
-/// authentication (its startup buffer). Without TLS: twice the larger, for rustls's buffers.
+/// binary at 128 MiB, 1 000 of each: 9.4 KiB authenticated and idle, 8.5 KiB more with 8 KiB of
+/// a message in, 11.3 KiB waiting for authentication (its startup buffer). Without TLS: twice
+/// the larger, for rustls's buffers.
 pub const CONNECTION_COST: usize = 20 << 10;
 /// All client connections at most, whatever the limit.
 pub const MAX_CONNECTIONS: usize = 20_000;
+/// What the kernel takes in for a client connection the router does not read: its receive
+/// buffer before it has grown (`tcp_rmem`'s default is 128 KiB, of which half is the window).
+/// A message waiting for a server, or a small one with rubbish behind it, holds that much in
+/// the machine's `tcp_mem` without any budget of the router's seeing it.
+pub const KERNEL_RECEIVE_PER_CONNECTION: usize = 64 << 10;
 /// Largest message held whole (a `Parse`); larger ones are refused with `54000`.
 pub const MAX_HELD_MESSAGE: usize = 8 << 20;
 /// The limit when the control plane names none (`ROUTER_MEMORY_MB`'s default).
@@ -150,6 +158,12 @@ impl FromStr for Cidr {
 /// Source of variables (the process environment, or a map in tests).
 pub trait Env {
     fn var(&self, name: &str) -> Option<String>;
+
+    /// The second value of `net.ipv4.tcp_mem` in bytes: where the kernel starts to press every
+    /// TCP connection of the machine. None where it cannot be read: no cap from it.
+    fn tcp_mem_pressure_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 pub struct ProcessEnv;
@@ -157,6 +171,13 @@ pub struct ProcessEnv;
 impl Env for ProcessEnv {
     fn var(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    fn tcp_mem_pressure_bytes(&self) -> Option<usize> {
+        // The router runs on the host network: this is the machine's.
+        let text = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_mem").ok()?;
+        let pages: usize = text.split_whitespace().nth(1)?.parse().ok()?;
+        Some(pages.saturating_mul(rustix::param::page_size()))
     }
 }
 
@@ -258,7 +279,9 @@ impl Config {
         let max_client_connections = bounded(
             "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS",
             parse(env, "OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS")?,
-            (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS),
+            (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS).min(
+                env.tcp_mem_pressure_bytes().map_or(usize::MAX, |b| (b / 2 / KERNEL_RECEIVE_PER_CONNECTION).max(1)),
+            ),
             &mut warnings,
         );
         let buffer_budget_bytes = bounded(
@@ -427,6 +450,24 @@ mod tests {
         assert_eq!(c.buffer_budget_bytes, 16 << 20);
         assert_eq!(c.max_held_message, 4 << 20, "a quarter of the budget per address");
         assert_eq!(c.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
+        // The kernel's TCP memory: half of tcp_mem[1] at 64 KiB each (1 GB: 15 600 pages, 487).
+        struct Machine(Vec<(&'static str, &'static str)>, usize);
+        impl Env for Machine {
+            fn var(&self, name: &str) -> Option<String> {
+                self.0.var(name)
+            }
+            fn tcp_mem_pressure_bytes(&self) -> Option<usize> {
+                Some(self.1)
+            }
+        }
+        let c = Config::from_env(&Machine(env(&[]), 15_600 * 4096)).unwrap();
+        assert_eq!((c.max_client_connections, c.max_connections_per_source), (487, 121));
+        let c = Config::from_env(&Machine(env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "1000")]), 15_600 * 4096))
+            .unwrap();
+        assert_eq!(c.max_client_connections, 487, "set by hand above it: lowered");
+        assert_eq!(c.warnings.len(), 1);
+        let big = Config::from_env(&Machine(env(&[]), 1 << 40)).unwrap();
+        assert_eq!(big.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS), "no difference");
         // Set by hand: lower stays, higher is lowered with a warning.
         let c = Config::from_env(&env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "100")])).unwrap();
         assert_eq!((c.max_client_connections, c.max_connections_per_source), (100, 25));
