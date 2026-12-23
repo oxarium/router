@@ -59,17 +59,48 @@ jobs:
           key: attack
       - name: devstack (of the head)
         run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
-      - name: Base and head, alternately
+      - name: Base and head, alternately, three rounds
         run: |
           set -euo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
-          for round in 1 2; do
+          for round in 1 2 3; do
             for side in base head; do
+              direct=0
+              [ "$side" = base ] && direct=1
               echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
               target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
-                --seconds 15 --clients 10 --rounds 1 | tee -a bench.txt
+                --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" \
+                | sed "s/^bench router /bench $side /; s/^bench direct /bench direct /" | tee -a bench.txt
               target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
             done
           done
-          { echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Pool size with 600 clients (the head)
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          for round in 1 2 3; do
+            for size in 5 15 30; do
+              target/release/devstack pgbench --router-bin out/head/oxarium-router --out "bench/out/pool-$size-$round" \
+                --seconds 10 --clients 600 --pool-size "$size" --direct 0 \
+                | sed "s/^bench router /bench pool-$size /" | grep '^bench' | grep -v ' connect ' | tee -a bench.txt
+            done
+          done
+      - name: Medians
+        if: success() || failure()
+        run: |
+          python3 - <<'PY' | tee medians.txt
+          import collections, statistics
+          runs = collections.defaultdict(list)
+          for line in open("bench.txt"):
+              f = line.split()
+              if len(f) == 11 and f[0] == "bench":
+                  runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
+          print(f"{'target':<8} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7}  runs")
+          for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), k[0])):
+              cols = list(zip(*runs[key]))
+              m = [statistics.median(c) for c in cols]
+              print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f}  {len(cols[0])}")
+          PY
+          { echo '```'; cat medians.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

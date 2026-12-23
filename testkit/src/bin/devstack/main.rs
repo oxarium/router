@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 20] [--clients 10] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -431,6 +431,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 struct BenchResult {
     tps: f64,
     p50_ms: f64,
+    p95_ms: f64,
     p99_ms: f64,
     failed: u64,
     /// Router CPU per transaction (router runs only).
@@ -471,13 +472,12 @@ async fn run_pgbench(
         PG_IMAGE,
         "pgbench",
         "-n",
-        "-S",
         "-T",
         &t,
         "-c",
         &c,
         "-j",
-        "2",
+        "4",
         "-l",
         "--log-prefix=/out/tx",
     ];
@@ -506,7 +506,14 @@ async fn run_pgbench(
         }
     }
     lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    BenchResult { tps, p50_ms: percentile(&lat, 0.50), p99_ms: percentile(&lat, 0.99), failed, router_cpu_us: 0.0 }
+    BenchResult {
+        tps,
+        p50_ms: percentile(&lat, 0.50),
+        p95_ms: percentile(&lat, 0.95),
+        p99_ms: percentile(&lat, 0.99),
+        failed,
+        router_cpu_us: 0.0,
+    }
 }
 
 fn host_uid() -> String {
@@ -517,16 +524,30 @@ fn host_gid() -> String {
     std::env::var("UID_GID").ok().and_then(|v| v.split(':').nth(1).map(str::to_owned)).unwrap_or_else(|| "1000".into())
 }
 
+/// pgbench against Postgres directly and through the router: the select-only and the default
+/// (TPC-B-like) script, `-M simple` and `-M prepared`, for each of `--clients` (a list), and new
+/// connections (`-C`, 10 clients). One run of each; the workflow alternates commits and takes
+/// medians. Every result is one `bench` line: target, script, mode, clients, tps, p50, p95, p99
+/// (ms), failed, router CPU per transaction (µs). `--direct 0` leaves the direct runs out.
 async fn pgbench(args: &Args) {
-    let seconds = args.get("seconds", 20u32);
-    let clients = args.get("clients", 10u32);
-    let rounds = args.get("rounds", 2u32);
+    let seconds = args.get("seconds", 10u32);
+    let clients: Vec<u32> = args
+        .string("clients")
+        .unwrap_or_else(|| "10,60,600".into())
+        .split(',')
+        .filter_map(|c| c.trim().parse().ok())
+        .collect();
+    let with_direct = args.get("direct", 1u32) == 1;
     let out = PathBuf::from(args.string("out").unwrap_or_else(|| "bench/out".into()));
     // Docker bind mounts need an absolute path.
     std::fs::create_dir_all(&out).unwrap();
     let out = std::fs::canonicalize(&out).unwrap();
-    let stack = Stack::start(args, &["-c", "max_connections=300", "-c", "shared_buffers=128MB"]).await;
-    let (db, pw) = stack.database(args.get("pool-size", 5));
+    let most = clients.iter().copied().max().unwrap_or(10);
+    let max_connections = format!("max_connections={}", most + 100);
+    let stack = Stack::start(args, &["-c", &max_connections, "-c", "shared_buffers=128MB"]).await;
+    let (mut db, pw) = stack.database(args.get("pool-size", 5));
+    // The router's caps are under test here, not a database's number of clients.
+    db.max_clients = most + 100;
     stack.wait_generation(stack.cp.add(db.clone())).await;
     let pg_pw = &stack.pg.superuser_password;
     let direct = format!("postgresql://postgres:{pg_pw}@{}/main", stack.pg_bridge);
@@ -552,64 +573,48 @@ async fn pgbench(args: &Args) {
     .unwrap();
     stack
         .pg
-        .psql("GRANT SELECT ON pgbench_accounts, pgbench_branches, pgbench_tellers, pgbench_history TO app")
+        .psql(
+            "GRANT SELECT, INSERT, UPDATE ON pgbench_accounts, pgbench_branches, pgbench_tellers, pgbench_history TO app",
+        )
         .await
         .unwrap();
-    println!(
-        "pgbench -S, {clients} clients, -j 2, {seconds} s per run, scale 10, pool size {}; best of {rounds} rounds",
-        db.pool_size
-    );
-    println!("{:<34} {:>10} {:>9} {:>9} {:>7}", "run", "tps", "p50 ms", "p99 ms", "failed");
-    for (mode, extra) in
-        [("simple", vec!["-M", "simple"]), ("prepared", vec!["-M", "prepared"]), ("extended", vec!["-M", "extended"])]
-    {
-        let mut best_direct: Option<BenchResult> = None;
-        let mut best_routed: Option<BenchResult> = None;
-        for r in 0..rounds {
-            let d = run_pgbench(&out, &format!("direct-{mode}-{r}"), &direct, &extra, seconds, clients).await;
-            let ticks = stack.cpu_ticks();
-            let mut rt = run_pgbench(&out, &format!("router-{mode}-{r}"), &routed, &extra, seconds, clients).await;
-            // Router CPU (user + system, 10 ms ticks) per transaction: a
-            // measure of its own cost that a busy host does not inflate much.
-            let transactions = rt.tps * f64::from(seconds);
-            if transactions > 0.0 {
-                rt.router_cpu_us = (stack.cpu_ticks() - ticks) as f64 * 10_000.0 / transactions;
-            }
-            if best_direct.as_ref().is_none_or(|b| d.tps > b.tps) {
-                best_direct = Some(d);
-            }
-            if best_routed.as_ref().is_none_or(|b| rt.tps > b.tps) {
-                best_routed = Some(rt);
+    println!("pgbench, {seconds} s per run, -j 4, scale 10, pool size {}, transaction mode", db.pool_size);
+    let mut runs: Vec<(&str, Vec<&str>, u32)> = Vec::new();
+    for &c in &clients {
+        for (script, flags) in [("select", vec!["-S"]), ("tpcb", vec![])] {
+            for mode in ["simple", "prepared"] {
+                let mut extra = flags.clone();
+                extra.extend(["-M", mode]);
+                runs.push((script, extra, c));
             }
         }
-        let (d, rt) = (best_direct.unwrap(), best_routed.unwrap());
-        println!(
-            "{:<34} {:>10.0} {:>9.3} {:>9.3} {:>7}",
-            format!("direct  -M {mode}"),
-            d.tps,
-            d.p50_ms,
-            d.p99_ms,
-            d.failed
-        );
-        println!(
-            "{:<34} {:>10.0} {:>9.3} {:>9.3} {:>7}",
-            format!("router  -M {mode} (transaction)"),
-            rt.tps,
-            rt.p50_ms,
-            rt.p99_ms,
-            rt.failed
-        );
-        println!(
-            "{:<34} {:>9.1}% {:>+9.3} {:>+9.3}",
-            "  router / direct, added latency",
-            rt.tps / d.tps * 100.0,
-            rt.p50_ms - d.p50_ms,
-            rt.p99_ms - d.p99_ms
-        );
-        println!("{:<34} {:>9.1} µs", "  router CPU per transaction", rt.router_cpu_us);
+    }
+    runs.push(("connect", vec!["-S", "-C", "-M", "simple"], 10));
+    for (script, extra, c) in &runs {
+        let mode = extra.iter().skip_while(|a| **a != "-M").nth(1).copied().unwrap_or("simple");
+        let label = format!("{script}-{mode}-{c}");
+        if with_direct {
+            let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c).await;
+            print_bench("direct", script, mode, *c, &d);
+        }
+        let ticks = stack.cpu_ticks();
+        let mut rt = run_pgbench(&out, &format!("router-{label}"), &routed, extra, seconds, *c).await;
+        // Router CPU (user + system, 10 ms ticks) per transaction.
+        let transactions = rt.tps * f64::from(seconds);
+        if transactions > 0.0 {
+            rt.router_cpu_us = (stack.cpu_ticks() - ticks) as f64 * 10_000.0 / transactions;
+        }
+        print_bench("router", script, mode, *c, &rt);
     }
     println!("router RSS after the runs: {} KiB", stack.rss_kb());
     stack.stop().await;
+}
+
+fn print_bench(target: &str, script: &str, mode: &str, clients: u32, r: &BenchResult) {
+    println!(
+        "bench {target} {script} {mode} {clients} {:.0} {:.3} {:.3} {:.3} {} {:.1}",
+        r.tps, r.p50_ms, r.p95_ms, r.p99_ms, r.failed, r.router_cpu_us
+    );
 }
 
 /// Opens `--clients` idle client connections spread over `--databases`

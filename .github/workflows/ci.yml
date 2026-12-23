@@ -121,7 +121,7 @@ jobs:
           target/release/devstack attack --router-bin out/oxarium-router --memory-mb 128 --kernel-mb 91 --seconds 30 | tee attack.txt || status=$?
           { echo '```'; grep '^attack\|^  ' attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - name: One 64 MiB SELECT, main and the head, at 0 and 1 ms between the router and Postgres
+      - name: One 64 MiB SELECT, main and the head in turns, three rounds, at 0 and 1 ms between the router and Postgres
         if: success() || failure()
         run: |
           set -euo pipefail
@@ -129,11 +129,13 @@ jobs:
           for delay in 0 1; do
             # The router reaches Postgres on the default bridge: delay what goes to it.
             [ "$delay" -gt 0 ] && sudo tc qdisc add dev docker0 root netem delay "${delay}ms"
-            for side in base head; do
-              bin=out/oxarium-router
-              [ "$side" = base ] && bin=out-base/oxarium-router
-              target/release/devstack attack --router-bin "$bin" --memory-mb 128 --kernel-mb 91 --scenario select-speed --seconds 5 \
-                | grep '^attack' | sed "s/^/$side, $delay ms: /" | tee -a select.txt
+            for round in 1 2 3; do
+              for side in base head; do
+                bin=out/oxarium-router
+                [ "$side" = base ] && bin=out-base/oxarium-router
+                target/release/devstack attack --router-bin "$bin" --memory-mb 128 --kernel-mb 91 --scenario select-speed --seconds 5 \
+                  | grep '^attack' | sed "s/^/$side, $delay ms, round $round: /" | tee -a select.txt
+              done
             done
             sudo tc qdisc del dev docker0 root 2>/dev/null || true
           done
