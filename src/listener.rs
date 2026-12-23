@@ -36,8 +36,8 @@ impl Drop for ConnSlot {
 }
 
 /// A slot within the caps: all connections, and those of one address (`source`; the control
-/// plane's connections are not counted by address). An address gets up to half while less than
-/// half of all is in use, a quarter after that (one office, or a proxy, is often one address).
+/// plane's connections are not counted by address) as [`crate::budget::source_may_take`] allows
+/// (one office, or a proxy, is often one address).
 fn take_slot(router: &Arc<Router>, source: Option<Source>) -> Option<ConnSlot> {
     let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
     let mut slot = ConnSlot(router.clone(), None);
@@ -46,13 +46,12 @@ fn take_slot(router: &Arc<Router>, source: Option<Source>) -> Option<ConnSlot> {
         return None;
     }
     if let Some(source) = source {
-        let allowed = if n <= max / 2 { (max / 2).max(1) } else { router.config.max_connections_per_source };
         let mut by = router.connections_by_source.lock().unwrap_or_else(|p| p.into_inner());
-        let of_source = by.entry(source).or_insert(0);
-        if *of_source >= allowed {
+        let mine = by.get(&source).copied().unwrap_or(0);
+        if !crate::budget::source_may_take(max, n - 1, mine, 1) {
             return None;
         }
-        *of_source += 1;
+        *by.entry(source).or_insert(0) += 1;
         slot.1 = Some(source);
     }
     Some(slot)

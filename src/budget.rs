@@ -2,9 +2,12 @@
 //! bound themselves"), in two budgets of an eighth of the memory limit each:
 //!
 //! * what passes: Postgres messages held whole, both ways, until they are written out; one
-//!   client address (IPv6: its /64) gets a quarter, one database half;
+//!   database gets half;
 //! * what stays: statement definitions (one copy per database) and the names clients give them;
-//!   one address gets a quarter, one database a quarter.
+//!   one database gets a quarter.
+//!
+//! One client address (IPv6: its /64) gets of these, as of the connections, what
+//! [`source_may_take`] allows.
 //!
 //! Nothing waits for its share without a time limit.
 
@@ -29,9 +32,19 @@ impl Source {
     }
 }
 
+/// Whether one client address that holds `mine` of a cap may take `cost` more while `used` of
+/// it is in use (fleet-protocol.md "The routers bound themselves"): up to half of the cap while
+/// less than half of it is in use, and above that at most a quarter of what is still free. The
+/// first comer gets half, the next ones 10, 8, 6.4 %: four addresses that take all they can
+/// get leave a quarter of the cap to everybody else. The cap itself is checked apart.
+pub fn source_may_take(cap: usize, used: usize, mine: usize, cost: usize) -> bool {
+    let half = cap.div_ceil(2);
+    let allowed = if used < half { half } else { (cap - used.min(cap)) / 4 };
+    mine + cost <= allowed
+}
+
 pub struct Budget {
     total: usize,
-    per_source: usize,
     per_database: usize,
     state: Mutex<State>,
     freed: Notify,
@@ -87,25 +100,19 @@ fn less<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: &K, bytes: us
 }
 
 impl Budget {
-    /// `total` bytes; a quarter of it per source, half per database.
+    /// `total` bytes; half of it per database.
     pub fn new(total: usize) -> Arc<Self> {
         Self::with_database_share(total, total / 2)
     }
 
-    /// `total` bytes; a quarter of it per source, `per_database` per database.
+    /// `total` bytes; `per_database` per database.
     pub fn with_database_share(total: usize, per_database: usize) -> Arc<Self> {
-        Arc::new(Self {
-            total,
-            per_source: total / 4,
-            per_database,
-            state: Mutex::new(State::default()),
-            freed: Notify::new(),
-        })
+        Arc::new(Self { total, per_database, state: Mutex::new(State::default()), freed: Notify::new() })
     }
 
-    /// The largest share one message can ever get.
+    /// The largest share one message can ever get (an address alone gets half).
     pub fn largest(&self) -> usize {
-        self.per_source.min(self.per_database)
+        (self.total / 2).min(self.per_database)
     }
 
     /// The bytes taken now.
@@ -121,7 +128,7 @@ impl Budget {
         let by_database = s.databases.get(database).copied().unwrap_or(0);
         if s.used + bytes > self.total
             || by_database + bytes > self.per_database
-            || by_source.is_some_and(|u| u + bytes > self.per_source)
+            || by_source.is_some_and(|mine| !source_may_take(self.total, s.used, mine, bytes))
         {
             return None;
         }
@@ -180,19 +187,48 @@ mod tests {
     }
 
     #[test]
-    fn an_address_gets_a_quarter_and_a_database_half() {
+    fn an_address_gets_half_alone_then_a_quarter_of_what_is_free_and_a_database_half() {
         let b = Budget::new(64);
         let (a, c) = (Some(Source::of("10.96.0.1".parse().unwrap())), Some(Source::of("10.96.0.2".parse().unwrap())));
-        let x = b.try_take(16, a, &db("x")).unwrap();
-        assert!(b.try_take(1, a, &db("y")).is_none(), "the address has its quarter");
-        let y = b.try_take(16, c, &db("x")).unwrap();
+        let x = b.try_take(32, a, &db("x")).unwrap();
+        assert!(b.try_take(1, a, &db("y")).is_none(), "the address has its half");
+        // Then a quarter of what is free: (64 - 32) / 4 = 8.
+        assert!(b.try_take(9, c, &db("y")).is_none());
+        let y = b.try_take(8, c, &db("y")).unwrap();
         assert!(b.try_take(1, None, &db("x")).is_none(), "the database has its half");
-        let z = b.try_take(32, None, &db("z")).unwrap();
+        let z = b.try_take(24, None, &db("z")).unwrap();
         assert!(b.try_take(1, None, &db("w")).is_none(), "all of it");
         assert_eq!(b.used(), 64);
         drop((x, y, z));
         assert_eq!(b.used(), 0);
         assert!(b.state.lock().unwrap().sources.is_empty() && b.state.lock().unwrap().databases.is_empty());
+    }
+
+    #[test]
+    fn four_greedy_addresses_leave_room_for_a_fifth() {
+        let b = Budget::new(100);
+        let addr = |i: u8| Some(Source::of(IpAddr::from([10, 96, 0, i])));
+        let mut held = Vec::new();
+        for (i, expect) in [(1, 50), (2, 10), (3, 8), (4, 6)] {
+            let mut n = 0;
+            while let Some(s) = b.try_take(1, addr(i), &db(&format!("d{i}"))) {
+                held.push(s);
+                n += 1;
+            }
+            assert_eq!(n, expect, "address {i}");
+        }
+        assert!(b.try_take(1, addr(5), &db("d5")).is_some(), "a fifth address");
+    }
+
+    #[test]
+    fn the_rule_in_numbers() {
+        assert!(source_may_take(100, 0, 0, 50));
+        assert!(!source_may_take(100, 0, 0, 51));
+        assert!(source_may_take(100, 49, 49, 1));
+        assert!(!source_may_take(100, 50, 50, 1));
+        assert!(source_may_take(100, 60, 0, 10));
+        assert!(!source_may_take(100, 60, 0, 11));
+        assert!(!source_may_take(100, 100, 0, 1));
     }
 
     #[test]
@@ -212,7 +248,7 @@ mod tests {
         let t = tokio::time::Instant::now();
         assert!(b.take(1, None, &db("x"), Duration::from_secs(2)).await.is_none());
         assert_eq!(t.elapsed(), Duration::from_secs(2));
-        assert!(b.take(17, None, &db("y"), Duration::from_secs(2)).await.is_none(), "over a quarter: never");
+        assert!(b.take(33, None, &db("y"), Duration::from_secs(2)).await.is_none(), "over half: never");
         let waiting = {
             let b = b.clone();
             tokio::spawn(async move { b.take(8, None, &db("x"), Duration::from_secs(5)).await.is_some() })

@@ -70,7 +70,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rotation::the_upstream_key_changes_in_either_order,
         rotation::a_held_handshake_does_not_outlive_a_revocation,
         memory::a_large_bind_streams_and_a_large_parse_is_refused,
-        memory::one_address_gets_half_then_a_quarter_of_the_connections,
+        memory::one_address_gets_half_then_a_quarter_of_what_is_free,
         memory::a_held_message_needs_progress_and_nobody_waits_for_ever,
         memory::statement_names_are_cut_where_postgres_cuts_them,
         control::trusted_console,

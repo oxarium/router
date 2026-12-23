@@ -37,8 +37,6 @@ pub struct Config {
     /// and no more than the kernel can hold [`KERNEL_RECEIVE_PER_CONNECTION`] for within half of
     /// the second value of `net.ipv4.tcp_mem` ([`Env::tcp_mem_pressure_bytes`]).
     pub max_client_connections: usize,
-    /// Connections of one client address (IPv6: its /64): a quarter of all.
-    pub max_connections_per_source: usize,
     /// Largest frontend message after authentication (streamed messages; held ones: below).
     pub max_message_bytes: usize,
     /// What passes: messages held whole, both ways (`Parse`, server messages that are not
@@ -307,7 +305,6 @@ impl Config {
             pg_allow,
             memory_bytes,
             max_client_connections,
-            max_connections_per_source: (max_client_connections / 4).max(1),
             max_message_bytes: parse(env, "OXARIUM_ROUTER_MAX_MESSAGE_BYTES")?.unwrap_or(64 << 20),
             buffer_budget_bytes,
             statement_budget_bytes,
@@ -391,7 +388,6 @@ mod tests {
         assert_eq!(c.statement_budget_bytes, 32 << 20);
         assert_eq!(c.max_held_message, 8 << 20);
         assert_eq!(c.max_client_connections, (128 << 20) / CONNECTION_COST);
-        assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
         assert!(c.warnings.is_empty());
         assert_eq!(c.identity_dir, PathBuf::from("/run/oxarium/identity"));
     }
@@ -461,7 +457,7 @@ mod tests {
             }
         }
         let c = Config::from_env(&Machine(env(&[]), 15_600 * 4096)).unwrap();
-        assert_eq!((c.max_client_connections, c.max_connections_per_source), (487, 121));
+        assert_eq!(c.max_client_connections, 487);
         let c = Config::from_env(&Machine(env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "1000")]), 15_600 * 4096))
             .unwrap();
         assert_eq!(c.max_client_connections, 487, "set by hand above it: lowered");
@@ -470,7 +466,7 @@ mod tests {
         assert_eq!(big.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS), "no difference");
         // Set by hand: lower stays, higher is lowered with a warning.
         let c = Config::from_env(&env(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "100")])).unwrap();
-        assert_eq!((c.max_client_connections, c.max_connections_per_source), (100, 25));
+        assert_eq!(c.max_client_connections, 100);
         let c = Config::from_env(&env(&[
             ("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "20000"),
             ("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES", "268435456"),

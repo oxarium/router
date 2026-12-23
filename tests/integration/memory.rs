@@ -1,5 +1,5 @@
 //! The router bounds its own memory (fleet-protocol.md "The routers bound themselves"): a large
-//! `Bind` streams, a `Parse` is held up to a cap, one address gets a quarter of the connections
+//! `Bind` streams, a `Parse` is held up to a cap, one address gets half alone and a quarter of what is free
 //! and of the budget, nobody waits for a share for ever and nobody keeps one without progress.
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -78,7 +78,7 @@ pub async fn a_large_bind_streams_and_a_large_parse_is_refused(env: Arc<Env>) ->
     Ok(())
 }
 
-pub async fn one_address_gets_half_then_a_quarter_of_the_connections(env: Arc<Env>) -> TestResult {
+pub async fn one_address_gets_half_then_a_quarter_of_what_is_free(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(2);
     env.cp.add(db.clone());
     let h = env.router(&[("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", "8")]).await?;
@@ -87,7 +87,7 @@ pub async fn one_address_gets_half_then_a_quarter_of_the_connections(env: Arc<En
     for _ in 0..4 {
         held.push(pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?);
     }
-    // With half in use, a quarter (2), which it has already.
+    // With half in use, a quarter of what is free (1), which it has already.
     let mut fifth = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect"))?;
     let code = first_error(&mut fifth, Duration::from_secs(3)).await?;
     ensure(code == "53300", format!("a fifth connection of the address: {code}"))?;
@@ -107,13 +107,17 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
     let h =
         env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "67108864"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
     let (keys, login) = (app_keys(&db)?, user("app", &db));
-    // One address announces a Parse of its whole share (2 MiB) and sends nothing more.
+    // One address announces two Parses of the largest held (2 MiB), its whole share alone (half
+    // of 8 MiB), and sends nothing more.
     let mut a = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a"))?;
     pgraw::login(&mut a, &login, &keys).await?;
     a.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a"))?;
     let announced = Instant::now();
+    let mut a2 = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a2"))?;
+    pgraw::login(&mut a2, &login, &keys).await?;
+    a2.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a2"))?;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // A second large message of the address waits 500 ms for a share, then 53200.
+    // A third large message of the address waits 500 ms for a share, then 53200.
     let mut b = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect b"))?;
     pgraw::login(&mut b, &login, &keys).await?;
     b.write_all(&pgraw::announce(b'P', MIB)).await.map_err(err("announce b"))?;
