@@ -160,7 +160,8 @@ impl Stack {
                     let bin = std::fs::canonicalize(&router_bin).unwrap().display().to_string();
                     let d = dir.display().to_string();
                     let mut c = Command::new("docker");
-                    c.args(["run", "--rm", "--name", name, "--network", "host", "--label", "oxarium-router-test=1"])
+                    // Not --rm: how it ended is read after it ended (stop removes it).
+                    c.args(["run", "--name", name, "--network", "host", "--label", "oxarium-router-test=1"])
                         .args(["--memory", &format!("{mb}m"), "--memory-swap", &format!("{mb}m")])
                         .args(["--ulimit", "nofile=65536:65536", "--user", &format!("{}:{}", host_uid(), host_gid())])
                         .args(["-v", &format!("{bin}:/oxarium-router:ro"), "-v", &format!("{d}:{d}:ro")])
@@ -270,19 +271,26 @@ impl Stack {
 
     /// The memory of the router's container (cgroup v2, systemd or cgroupfs driver).
     fn memory(&self) -> Option<Memory> {
+        Memory::of(&self.cgroup()?)
+    }
+
+    /// The cgroup directory of the router's container.
+    fn cgroup(&self) -> Option<String> {
         let name = self.container.as_ref()?;
         let out = std::process::Command::new("docker").args(["inspect", "-f", "{{.Id}}", name]).output().ok()?;
         let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let dirs = [format!("/sys/fs/cgroup/system.slice/docker-{id}.scope"), format!("/sys/fs/cgroup/docker/{id}")];
-        let dir = dirs.iter().find(|d| std::path::Path::new(d).join("memory.current").exists())?;
-        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap_or_default();
-        let number = |f: &str| read(f).trim().parse::<u64>().unwrap_or(0);
-        let oom_kills = read("memory.events")
-            .lines()
-            .find_map(|l| l.strip_prefix("oom_kill "))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        Some(Memory { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+        dirs.into_iter().find(|d| std::path::Path::new(d).join("memory.current").exists())
+    }
+
+    /// How the router's container ended (`docker inspect`).
+    fn ended(&self) -> Option<String> {
+        let name = self.container.as_ref()?;
+        let out = std::process::Command::new("docker")
+            .args(["inspect", "-f", "exit code {{.State.ExitCode}}, OOM-killed {{.State.OOMKilled}}", name])
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     /// Whether the router process (or its container) still runs.
@@ -307,6 +315,19 @@ struct Memory {
     current: u64,
     peak: u64,
     oom_kills: u64,
+}
+
+impl Memory {
+    fn of(dir: &str) -> Option<Self> {
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).ok();
+        let number = |f: &str| read(f).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let oom_kills = read("memory.events")?
+            .lines()
+            .find_map(|l| l.strip_prefix("oom_kill "))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        Some(Self { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+    }
 }
 
 mod attack;

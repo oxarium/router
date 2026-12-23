@@ -55,6 +55,17 @@ pub async fn run(args: &Args) -> bool {
         let addr = stack.router_pg;
         let user = format!("app.{}", target.db_ref);
         let keys = target.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).expect("app login");
+        // The cgroup goes with a container that dies: its peak is sampled meanwhile.
+        let sampler = stack.cgroup().map(|dir| {
+            tokio::spawn(async move {
+                let mut seen = Memory::default();
+                while let Some(m) = Memory::of(&dir) {
+                    seen = Memory { current: m.current, peak: seen.peak.max(m.peak), oom_kills: m.oom_kills };
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                seen
+            })
+        });
         let probe = tokio::spawn(probes(addr, victim.clone(), victim_pw.clone(), name != "unauth", seconds));
         let started = Instant::now();
         let note = match name.as_str() {
@@ -70,7 +81,15 @@ pub async fn run(args: &Args) -> bool {
         };
         let probes = probe.await.unwrap_or_default();
         let alive = stack.alive() && stack.health().await.is_some();
-        let memory = stack.memory().unwrap_or_default();
+        let memory = match (stack.memory(), sampler) {
+            (Some(m), Some(s)) => {
+                s.abort();
+                m
+            }
+            (None, Some(s)) => s.await.unwrap_or_default(),
+            (m, None) => m.unwrap_or_default(),
+        };
+        let note = if alive { note } else { format!("{note} | ended: {}", stack.ended().unwrap_or_default()) };
         let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
         passed &= ok;
         report(&name, ok, &probes, alive, memory, limit_mb, &note);

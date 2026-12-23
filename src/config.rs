@@ -66,8 +66,8 @@ pub struct Config {
 
 /// What one client connection costs the router, kernel socket buffers included (they are
 /// charged to its container), measured with `devstack attack --scenario cost` on the release
-/// binary at 128 MiB: 19.2 KiB authenticated and idle (its share of the pool's server
-/// connections included), 9.9 KiB waiting for authentication. Rounded up.
+/// binary at 128 MiB, 2 000 of each: 8.0 KiB authenticated and idle, 9.9 KiB waiting for
+/// authentication (its startup buffer). Without TLS: twice the larger, for rustls's buffers.
 pub const CONNECTION_COST: usize = 20 << 10;
 /// All client connections at most, whatever the limit.
 pub const MAX_CONNECTIONS: usize = 20_000;
