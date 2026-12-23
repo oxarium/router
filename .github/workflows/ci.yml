@@ -121,6 +121,19 @@ jobs:
           target/release/devstack attack --router-bin out/oxarium-router --memory-mb 128 --kernel-mb 91 --seconds 30 | tee attack.txt || status=$?
           { echo '```'; grep '^attack\|^  ' attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: What an idle router costs with 2, 8 and 32 worker threads (the head)
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          # Its memory at start, and with 200 idle clients of 10 databases that each ran a query
+          # (so every thread has allocated).
+          for n in 2 8 32; do
+            target/release/devstack idle --router-bin out/oxarium-router --router-threads "$n" --clients 200 --databases 10 \
+              | grep '^router' | sed "s/^/$n worker threads: /" | tee -a threads.txt
+          done
+          { echo '```'; cat threads.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: One 64 MiB SELECT, main and the head in turns, three rounds, at 0 and 1 ms between the router and Postgres
         if: success() || failure()
         run: |
