@@ -33,10 +33,37 @@ pub struct StmtDef {
     pub query: Box<[u8]>,
     /// Parameter-type block as sent in `Parse` (count word + OIDs).
     pub param_types: Box<[u8]>,
-    /// What its texts take, from the database's budget for what stays (crate::budget), for as
-    /// long as any client of the database has it.
+    /// What it takes ([`StmtDef::cost`]), from the database's budget for what stays
+    /// (crate::budget), for as long as any client of the database has it.
     pub share: Option<Share>,
+    /// The database's definitions it is kept in: it takes its entry out when it goes.
+    home: Option<Weak<Definitions>>,
 }
+
+impl Drop for StmtDef {
+    fn drop(&mut self) {
+        let Some(home) = self.home.take().and_then(|h| h.upgrade()) else { return };
+        let me: *const StmtDef = self;
+        let mut m = home.map.lock().unwrap_or_else(|p| p.into_inner());
+        // Only its own entry: another copy of the same statement may have come since.
+        if m.live.get(&self.id).is_some_and(|w| std::ptr::eq(w.as_ptr(), me)) {
+            m.live.remove(&self.id);
+        }
+    }
+}
+
+/// What an allocation of `n` bytes takes: the allocator's size classes are about an eighth
+/// apart, the smallest 16 bytes.
+const fn allocated(n: usize) -> usize {
+    if n == 0 { 0 } else { n + n / 8 + 16 }
+}
+
+/// What a definition takes besides its texts: the `Arc` (two counts and the `StmtDef`), the box
+/// of its share, and its entry in the database's map at the map's lowest load (half full: key,
+/// `Weak` and control byte twice). About 250 bytes; a `select 1` takes about 300.
+const DEFINITION_OVERHEAD: usize = allocated(2 * size_of::<usize>() + size_of::<StmtDef>())
+    + allocated(crate::budget::SHARE_BYTES)
+    + 2 * (size_of::<StmtId>() + size_of::<Weak<StmtDef>>() + 1);
 
 impl PartialEq for StmtDef {
     fn eq(&self, other: &Self) -> bool {
@@ -65,12 +92,12 @@ impl StmtDef {
     }
 
     pub fn with_id(id: StmtId, query: &[u8], param_types: &[u8], share: Option<Share>) -> Self {
-        Self { id, query: query.into(), param_types: param_types.into(), share }
+        Self { id, query: query.into(), param_types: param_types.into(), share, home: None }
     }
 
-    /// What a definition of these texts takes (its share).
+    /// What a definition of these texts takes (its share), as the allocator counts it.
     pub fn cost(query: &[u8], param_types: &[u8]) -> usize {
-        query.len() + param_types.len() + 96
+        allocated(query.len()) + allocated(param_types.len()) + DEFINITION_OVERHEAD
     }
 
     /// The length of the `Parse` that prepares it on a server connection.
@@ -96,7 +123,7 @@ pub fn server_name(id: &StmtId) -> [u8; NAME_PREFIX.len() + 2 * ID_LEN] {
 }
 
 /// The statement definitions of one database, one copy each however many clients prepared it
-/// (a client holds an `Arc`; the copy goes when the last one lets go).
+/// (a client holds an `Arc`; the copy and its entry go when the last one lets go).
 #[derive(Debug, Default)]
 pub struct Definitions {
     map: Mutex<DefinitionMap>,
@@ -115,11 +142,14 @@ impl Definitions {
     }
 
     /// Keeps `def`, or gives the copy that is already there.
-    pub fn intern(&self, def: StmtDef) -> Arc<StmtDef> {
+    pub fn intern(self: &Arc<Self>, mut def: StmtDef) -> Arc<StmtDef> {
         let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = m.live.get(&def.id).and_then(Weak::upgrade) {
+            // `def` has no home yet: dropping it here does not lock the map again.
             return existing;
         }
+        def.home = Some(Arc::downgrade(self));
+        // Entries go with their definitions; a sweep is only a net.
         if m.live.len() >= 2 * m.swept.max(64) {
             m.live.retain(|_, w| w.strong_count() > 0);
             m.swept = m.live.len();
@@ -147,9 +177,9 @@ pub struct ClientStatements {
     bytes: usize,
 }
 
-/// What a name takes: the name and its map entry with the `Arc`.
+/// What a name takes: the name and its map entry with the `Arc` at the map's lowest load.
 fn cost(name: &[u8], _def: &StmtDef) -> usize {
-    name.len() + 64
+    allocated(name.len()) + 2 * (size_of::<Box<[u8]>>() + size_of::<Arc<StmtDef>>() + 1)
 }
 
 impl ClientStatements {
@@ -286,23 +316,25 @@ mod tests {
         let big = Arc::new(StmtDef::new(&[b'x'; 1000], b"\0\0", b""));
         let small = Arc::new(StmtDef::new(b"select 1", b"\0\0", b""));
         // Names only: the definitions are the database's.
+        let name = |len: usize| cost(&vec![b'n'; len], &big);
+        assert!((60..=90).contains(&name(1)), "{}", name(1));
         c.insert(b"a", big.clone());
-        assert_eq!(c.bytes(), 1 + 64);
+        assert_eq!(c.bytes(), name(1));
         let previous = c.insert(b"a", small.clone());
-        assert_eq!(c.bytes(), 1 + 64);
+        assert_eq!(c.bytes(), name(1));
         c.restore(b"a", previous);
-        assert_eq!(c.bytes(), 1 + 64);
+        assert_eq!(c.bytes(), name(1));
         c.insert(b"bb", small);
         c.remove(b"a");
         c.restore(b"c", None);
-        assert_eq!(c.bytes(), 2 + 64);
+        assert_eq!(c.bytes(), name(2));
         c.clear();
         assert_eq!(c.bytes(), 0);
     }
 
     #[test]
     fn a_database_keeps_one_copy_of_a_definition() {
-        let defs = Definitions::default();
+        let defs = Arc::new(Definitions::default());
         let a = defs.intern(StmtDef::new(b"select 1", b"\0\0", b"public"));
         let b = defs.intern(StmtDef::new(b"select 1", b"\0\0", b"public"));
         assert!(Arc::ptr_eq(&a, &b));
@@ -312,11 +344,26 @@ mod tests {
         drop((a, b));
         assert!(defs.get(&id).is_none(), "the copy goes with the last client");
         assert!(defs.is_empty());
-        // Dead entries are swept as the map grows.
+        // A definition takes its entry with it.
+        assert!(defs.map.lock().unwrap().live.is_empty());
         for i in 0..1000u32 {
             drop(defs.intern(StmtDef::new(&i.to_be_bytes(), b"\0\0", b"")));
         }
-        assert!(defs.map.lock().unwrap().live.len() <= 128);
+        assert!(defs.map.lock().unwrap().live.is_empty());
+        // Not the entry of a newer copy.
+        let old = defs.intern(StmtDef::new(b"select 2", b"\0\0", b""));
+        let id = old.id;
+        defs.map.lock().unwrap().live.remove(&id);
+        let new = defs.intern(StmtDef::new(b"select 2", b"\0\0", b""));
+        drop(old);
+        assert!(defs.get(&id).is_some_and(|d| Arc::ptr_eq(&d, &new)));
+    }
+
+    #[test]
+    fn a_definition_costs_what_it_takes() {
+        let small = StmtDef::cost(b"select 1", b"\0\0");
+        assert!((250..=320).contains(&small), "{small}");
+        assert!(StmtDef::cost(&[0; 60 << 10], b"\0\0") > (60 << 10) * 9 / 8);
     }
 
     #[test]

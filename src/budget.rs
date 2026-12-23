@@ -48,6 +48,9 @@ struct State {
 /// `Option<Share>`, mostly `None`.
 pub struct Share(Box<Taken>);
 
+/// What the box of a share takes.
+pub const SHARE_BYTES: usize = size_of::<Taken>();
+
 struct Taken {
     budget: Arc<Budget>,
     bytes: usize,
