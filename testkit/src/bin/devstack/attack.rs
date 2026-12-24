@@ -6,6 +6,8 @@
 //! - `bind`: 16 sessions of one tenant send 64 MiB `Bind`s at once;
 //! - `announce`: messages announced (8 and 64 MiB `Parse`, 64 MiB `Bind`) and sent a byte at a time;
 //! - `unauth`: 20 000 connections of one address that never authenticate;
+//! - `data-flood`: 5 000 connections on the `data` listener that never send a preamble, half of
+//!   them after a TLS handshake with an `oxa-data` certificate;
 //! - and what is held while a server or a client does not read ([`held`]).
 //!
 //! The attacker connects from 127.0.0.1 (`cost`: 127.0.1.x), the normal client from 127.0.0.2.
@@ -41,6 +43,7 @@ pub async fn run(args: &Args) -> bool {
         "bind",
         "announce",
         "unauth",
+        "data-flood",
         "syncs",
         "behind",
         "parse-behind",
@@ -128,6 +131,7 @@ pub async fn run(args: &Args) -> bool {
             "bind" => bind(addr, &user, &keys, started + seconds).await,
             "announce" => announce(addr, &user, &keys, started + seconds).await,
             "unauth" => unauth(addr, &user, started + seconds).await,
+            "data-flood" => data_flood(&stack, started + seconds, args.get("memory-mb", 0u64)).await,
             "syncs" => held::syncs(addr, tenants[0].clone(), started + seconds).await,
             "behind" => held::behind(addr, tenants[0].clone(), started + seconds).await,
             "parse-behind" => held::parse_behind(addr, tenants[0].clone(), started + seconds).await,
@@ -178,7 +182,12 @@ pub async fn run(args: &Args) -> bool {
             Some(0) | None => note,
             Some(n) => format!("{note} | pool slots lost: {n}"),
         };
-        let ok = probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0 && lost.unwrap_or(0) == 0;
+        let ok = probes.failed.is_empty()
+            && probes.ok > 0
+            && alive
+            && memory.oom_kills == 0
+            && lost.unwrap_or(0) == 0
+            && !note.contains("(OVER its cap");
         passed &= ok;
         let peak = *peak.lock().unwrap();
         let near = peak.at.and_then(|at| probes.p99_near(at)).map_or("-".to_owned(), |p| format!("{p:.0} ms"));
@@ -458,6 +467,97 @@ async fn unauth(addr: SocketAddr, user: &str, end: Instant) -> String {
         "attacker connections opened {}, open at most {}",
         opened.load(Ordering::Relaxed),
         most.load(Ordering::Relaxed)
+    )
+}
+
+/// `data-flood`: 5 000 connections on the `data` listener that never send a preamble (half of
+/// them after a TLS handshake with an `oxa-data` certificate, the expensive part), each again 5 s
+/// after it was closed, while the normal client is served on `pg`. The listener has its own cap
+/// (a sixteenth of the limit at 20 KiB), so `pg` keeps its place and the router its memory.
+async fn data_flood(stack: &super::Stack, end: Instant, memory_mb: u64) -> String {
+    use oxarium_router_testkit::pki::{Eku, ROUTER_DNS};
+    let leaf = stack.pki.leaf(
+        "oxa-data",
+        &["urn:oxarium:service:data:0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"],
+        &[],
+        &[],
+        &[Eku::Client],
+    );
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(stack.pki.roots())
+        .with_client_auth_cert(leaf.chain(), leaf.key())
+        .expect("client certificate");
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let addr = stack.router_data;
+    let (open, most, opened, handshakes) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let kept = Arc::new(AtomicU64::new(0));
+    let watcher = {
+        let (kept, health) = (kept.clone(), stack.router_health);
+        tokio::spawn(async move {
+            while Instant::now() < end {
+                if let Some(n) = super::health_at(health).await.and_then(|h| h["data_connections"].as_u64()) {
+                    kept.fetch_max(n, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let mut tasks = Vec::new();
+    for i in 0..5_000u32 {
+        let (open, most, opened, handshakes, tls) =
+            (open.clone(), most.clone(), opened.clone(), handshakes.clone(), tls.clone());
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(u64::from(i) * 200)).await;
+            while Instant::now() < end {
+                let Ok(s) = pgraw::connect_from(ATTACKER, addr).await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                opened.fetch_add(1, Ordering::Relaxed);
+                let n = open.fetch_add(1, Ordering::Relaxed) + 1;
+                most.fetch_max(n, Ordering::Relaxed);
+                let left = end.saturating_duration_since(Instant::now());
+                let mut buf = [0u8; 256];
+                if i % 2 == 1 {
+                    let name = rustls_pki_types::ServerName::try_from(ROUTER_DNS).expect("name");
+                    if let Ok(Ok(mut t)) = tokio::time::timeout(left, tls.connect(name, s)).await {
+                        handshakes.fetch_add(1, Ordering::Relaxed);
+                        let left = end.saturating_duration_since(Instant::now());
+                        let _ = tokio::time::timeout(left, async {
+                            while matches!(t.read(&mut buf).await, Ok(n) if n > 0) {}
+                        })
+                        .await;
+                    }
+                } else {
+                    let mut s = s;
+                    let _ =
+                        tokio::time::timeout(left, async { while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {} })
+                            .await;
+                }
+                open.fetch_sub(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5_000 + u64::from(i % 1_000))).await;
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    watcher.abort();
+    let cap = if memory_mb > 0 { ((memory_mb << 20) / 16 / (20 << 10)).max(64) } else { 0 };
+    let kept = kept.load(Ordering::Relaxed);
+    format!(
+        "data connections opened {}, open at most {}, TLS handshakes {}, kept by the router at most {kept}{}",
+        opened.load(Ordering::Relaxed),
+        most.load(Ordering::Relaxed),
+        handshakes.load(Ordering::Relaxed),
+        if cap > 0 && kept > cap { format!(" (OVER its cap of {cap})") } else { format!(" (cap {cap})") },
     )
 }
 

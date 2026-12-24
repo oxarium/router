@@ -151,6 +151,9 @@ pub struct DbRoute {
     /// Session-mode connections of the `platform` role, outside `pool_size`
     /// (`pool.platform`; [`DEFAULT_PLATFORM`] when the route leaves it out).
     pub platform_size: usize,
+    /// Session-mode connections of the Data API's two logins together, outside `pool_size`
+    /// (`pool.data`); 0: the API is off, and the `data` listener refuses the database.
+    pub data_size: usize,
     pub roles: HashMap<String, RoleCreds>,
     pub logins: HashMap<String, Arc<Login>>,
     /// Traffic-control rules (#37); `None`: no control.
@@ -166,6 +169,7 @@ impl std::fmt::Debug for DbRoute {
             .field("pool_size", &self.pool_size)
             .field("max_clients", &self.max_clients)
             .field("platform_size", &self.platform_size)
+            .field("data_size", &self.data_size)
             .field("roles", &self.roles.keys().collect::<Vec<_>>())
             .field("logins", &self.logins.keys().collect::<Vec<_>>())
             .field("traffic", &self.traffic)
@@ -244,6 +248,9 @@ struct RawPool {
     max_clients: u32,
     #[serde(default = "default_platform")]
     platform: u32,
+    /// Only for databases with the Data API on.
+    #[serde(default)]
+    data: u32,
 }
 
 fn default_platform() -> u32 {
@@ -343,9 +350,25 @@ fn valid_role(r: &str) -> bool {
         || r.strip_prefix("project_").is_some_and(|p| valid_ref(p) || p.strip_suffix("_preview").is_some_and(valid_ref))
 }
 
-/// Roles the router may log in upstream as: the tenant roles and `platform`.
+/// The Data API's two logins (fleet-protocol.md "Data API service"). Like `platform` they have
+/// upstream credentials in `roles` and never a login: only the `data` listener may use them.
+pub const DATA_ROLES: [&str; 2] = ["authenticator", "oxa_service"];
+
+pub fn is_data_role(r: &str) -> bool {
+    DATA_ROLES.contains(&r)
+}
+
+/// Roles the router may log in upstream as: the tenant roles, `platform` and the Data API's.
 fn valid_upstream_role(r: &str) -> bool {
-    valid_role(r) || r == PLATFORM_ROLE
+    valid_role(r) || r == PLATFORM_ROLE || is_data_role(r)
+}
+
+impl DbRoute {
+    /// The `data` listener may open `login` for this database: the API is on (`pool.data`) and
+    /// the route carries the login's keys.
+    pub fn serves_data(&self, login: &str) -> bool {
+        is_data_role(login) && self.data_size > 0 && self.roles.contains_key(login)
+    }
 }
 
 fn decode_key(field: &str, b64: &str) -> Result<Key, RouteError> {
@@ -403,6 +426,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         || raw.pool.max_clients > 100_000
         || raw.pool.platform == 0
         || raw.pool.platform > 100
+        || raw.pool.data > 100
     {
         return Err(err("pool sizes out of range"));
     }
@@ -425,9 +449,9 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
     }
     let mut logins = HashMap::with_capacity(raw.logins.len());
     for l in raw.logins {
-        // `platform` is never a login: neither as the role nor as the
-        // user name a client would type.
-        if !valid_name(&l.user) || l.user == PLATFORM_ROLE || !valid_role(&l.role) {
+        // `platform` and the Data API's logins are never logins here: neither as the role nor as
+        // the user name a client would type.
+        if !valid_name(&l.user) || l.user == PLATFORM_ROLE || is_data_role(&l.user) || !valid_role(&l.role) {
             return Err(err("invalid login or role name"));
         }
         let mode = match l.mode.as_deref() {
@@ -476,6 +500,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         pool_size: raw.pool.size as usize,
         max_clients: raw.pool.max_clients as usize,
         platform_size: raw.pool.platform as usize,
+        data_size: raw.pool.data as usize,
         roles,
         logins,
         traffic,
@@ -796,6 +821,54 @@ mod tests {
             serde_json::json!({ "user": "platform", "role": "app", "scram": scram }),
         ] {
             let (snap, skipped) = parse_snapshot(snapshot(serde_json::json!([login])).as_bytes()).unwrap();
+            assert!(snap.databases.is_empty(), "{login}");
+            assert_eq!(skipped, vec!["k3x9p2m7q4r8tz".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn data_logins_are_upstream_only_and_need_pool_data() {
+        let snapshot = |pool: serde_json::Value, logins: serde_json::Value| {
+            serde_json::json!({
+                "generation": 1,
+                "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                    "pool": pool,
+                    "roles": { "app": { "client_key": key_b64(1) },
+                               "authenticator": { "client_key": key_b64(2), "server_key": key_b64(3) },
+                               "oxa_service": { "client_key": key_b64(4), "server_key": key_b64(5) } },
+                    "logins": logins }]
+            })
+            .to_string()
+        };
+        let on = serde_json::json!({ "size": 5, "max_clients": 200, "data": 8 });
+        let (snap, skipped) = parse_snapshot(snapshot(on.clone(), serde_json::json!([])).as_bytes()).unwrap();
+        assert!(skipped.is_empty());
+        let db = snap.databases.get("k3x9p2m7q4r8tz").unwrap();
+        assert_eq!(db.data_size, 8);
+        assert!(db.serves_data("authenticator") && db.serves_data("oxa_service"));
+        assert!(!db.serves_data("app") && !db.serves_data("platform"), "only the two");
+
+        // Without `pool.data` (the API is off): the keys are there, the listener refuses.
+        let off = serde_json::json!({ "size": 5, "max_clients": 200 });
+        let (snap, _) = parse_snapshot(snapshot(off, serde_json::json!([])).as_bytes()).unwrap();
+        let db = snap.databases.get("k3x9p2m7q4r8tz").unwrap();
+        assert_eq!(db.data_size, 0);
+        assert!(!db.serves_data("authenticator"));
+
+        let too_many = serde_json::json!({ "size": 5, "max_clients": 200, "data": 101 });
+        let (snap, _) = parse_snapshot(snapshot(too_many, serde_json::json!([])).as_bytes()).unwrap();
+        assert!(snap.databases.is_empty());
+
+        // A login may neither use the roles nor be named after them.
+        let scram = serde_json::json!({ "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                                         "stored_key": key_b64(6), "server_key": key_b64(7) });
+        for login in [
+            serde_json::json!({ "user": "s_7hq2m4xk", "role": "authenticator", "scram": scram }),
+            serde_json::json!({ "user": "authenticator", "role": "app", "scram": scram }),
+            serde_json::json!({ "user": "oxa_service", "role": "app", "scram": scram }),
+            serde_json::json!({ "user": "app", "role": "oxa_service", "scram": scram }),
+        ] {
+            let (snap, skipped) = parse_snapshot(snapshot(on.clone(), serde_json::json!([login])).as_bytes()).unwrap();
             assert!(snap.databases.is_empty(), "{login}");
             assert_eq!(skipped, vec!["k3x9p2m7q4r8tz".to_owned()]);
         }

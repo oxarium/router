@@ -24,6 +24,9 @@ pub struct Config {
     pub pg_listen: SocketAddr,
     /// `control` listener (TLS 1.3 mTLS, the control plane only).
     pub control_listen: SocketAddr,
+    /// `data` listener (TLS 1.3 mTLS, `oxa-data` only): the overlay address, port 7433; `None`
+    /// without one (a test that sets the `pg` listener by hand) unless set.
+    pub data_listen: Option<SocketAddr>,
     /// Health endpoint (loopback).
     pub health_listen: SocketAddr,
     /// Source networks allowed on the `pg` listener (empty: any; the agent's
@@ -38,6 +41,11 @@ pub struct Config {
     /// thirds of the second value of `net.ipv4.tcp_mem` ([`Env::tcp_mem_pressure_bytes`]); the
     /// pressure watcher covers the rest (crate::pressure).
     pub max_client_connections: usize,
+    /// Connections on the `data` listener, apart from the above so that they never take the
+    /// applications' place: a sixteenth of the limit at [`CONNECTION_COST`], at least
+    /// [`MIN_DATA_CONNECTIONS`]. Each holds at most one server connection of its database's
+    /// `pool.data`; more only wait (2 s) or do not finish their handshake.
+    pub max_data_connections: usize,
     /// Largest frontend message after authentication (streamed messages; held ones: below).
     pub max_message_bytes: usize,
     /// What passes: messages held whole, both ways (`Parse`, server messages that are not
@@ -76,6 +84,8 @@ pub struct Config {
 pub const CONNECTION_COST: usize = 20 << 10;
 /// All client connections at most, whatever the limit.
 pub const MAX_CONNECTIONS: usize = 20_000;
+/// `data` listener connections at least, whatever the limit.
+pub const MIN_DATA_CONNECTIONS: usize = 64;
 /// What the kernel takes in for a client connection the router does not read: its receive
 /// buffer before it has grown (`tcp_rmem`'s default is 128 KiB, of which half is the window).
 /// A message waiting for a server, or a small one with rubbish behind it, holds that much in
@@ -244,6 +254,8 @@ impl Config {
                 7432,
             ),
         };
+        let data_listen =
+            parse::<SocketAddr>(env, "OXARIUM_ROUTER_DATA_LISTEN")?.or(overlay.map(|a| SocketAddr::new(a, 7433)));
         let health_listen = parse::<SocketAddr>(env, "OXARIUM_ROUTER_HEALTH_LISTEN")?
             .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 9432)));
         let pg_allow = match env.var("OXARIUM_ROUTER_PG_ALLOW") {
@@ -283,6 +295,12 @@ impl Config {
             ),
             &mut warnings,
         );
+        let max_data_connections = bounded(
+            "OXARIUM_ROUTER_MAX_DATA_CONNECTIONS",
+            parse(env, "OXARIUM_ROUTER_MAX_DATA_CONNECTIONS")?,
+            (memory_bytes / 16 / CONNECTION_COST).max(MIN_DATA_CONNECTIONS),
+            &mut warnings,
+        );
         let buffer_budget_bytes = bounded(
             "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES",
             parse(env, "OXARIUM_ROUTER_BUFFER_BUDGET_BYTES")?,
@@ -302,10 +320,12 @@ impl Config {
             identity_dir,
             pg_listen,
             control_listen,
+            data_listen,
             health_listen,
             pg_allow,
             memory_bytes,
             max_client_connections,
+            max_data_connections,
             max_message_bytes: parse(env, "OXARIUM_ROUTER_MAX_MESSAGE_BYTES")?.unwrap_or(64 << 20),
             buffer_budget_bytes,
             statement_budget_bytes,
@@ -334,6 +354,7 @@ impl Config {
     fn validate(&self) -> Result<(), ConfigError> {
         let positive = [
             ("OXARIUM_ROUTER_MAX_CLIENT_CONNECTIONS", self.max_client_connections),
+            ("OXARIUM_ROUTER_MAX_DATA_CONNECTIONS", self.max_data_connections),
             ("OXARIUM_ROUTER_PREPARED_PER_SERVER", self.prepared_per_server),
             ("OXARIUM_ROUTER_PREPARED_PER_CLIENT", self.prepared_per_client),
         ];
@@ -375,6 +396,7 @@ mod tests {
         let c = Config::from_env(&env).unwrap();
         assert_eq!(c.pg_listen, "10.90.0.7:5432".parse().unwrap());
         assert_eq!(c.control_listen, "10.0.1.23:7432".parse().unwrap());
+        assert_eq!(c.data_listen, Some("10.90.0.7:7433".parse().unwrap()), "on the overlay, also self-hosted");
         assert_eq!(c.health_listen, "127.0.0.1:9432".parse().unwrap());
         assert_eq!(c.auth_timeout, Duration::from_secs(10));
         assert_eq!(c.queue_timeout, Duration::from_secs(10));
@@ -389,6 +411,7 @@ mod tests {
         assert_eq!(c.statement_budget_bytes, 32 << 20);
         assert_eq!(c.max_held_message, 8 << 20);
         assert_eq!(c.max_client_connections, (128 << 20) / CONNECTION_COST);
+        assert_eq!(c.max_data_connections, (16 << 20) / CONNECTION_COST, "its own, a sixteenth");
         assert!(c.warnings.is_empty());
         assert_eq!(c.identity_dir, PathBuf::from("/run/oxarium/identity"));
     }
@@ -447,6 +470,7 @@ mod tests {
         assert_eq!(c.buffer_budget_bytes, 16 << 20);
         assert_eq!(c.max_held_message, 4 << 20, "a quarter of the budget per address");
         assert_eq!(c.max_client_connections, ((64 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
+        assert_eq!(c.max_data_connections, 409, "128 MiB: a sixteenth at 20 KiB");
         // The kernel's TCP memory: two thirds of tcp_mem[1] at 64 KiB each (1 GB: 15 600 pages, 650).
         struct Machine(Vec<(&'static str, &'static str)>, usize);
         impl Env for Machine {

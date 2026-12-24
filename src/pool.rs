@@ -32,18 +32,26 @@ use crate::wake::WakeOutcome;
 /// Idle connections unused for longer are checked before reuse.
 const LIVENESS_CHECK_AFTER: Duration = Duration::from_secs(1);
 
-/// The connections the `platform` role (sign-in and billing in a Workspace
-/// DB) may hold per database on this router, on top of `pool_size`, so that
-/// traffic never takes the tenant's connections (auth.md). Its size follows
-/// the route's `pool.platform`; a connection out when it shrinks is dropped
-/// on its return instead of coming back as a permit.
-struct PlatformShare {
+/// Which share outside `pool_size` a session-mode connection came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outside {
+    /// The `platform` role (sign-in and billing in a Workspace DB, auth.md): `pool.platform`.
+    Platform,
+    /// The Data API's two logins (fleet-protocol.md "Data API service"): `pool.data`.
+    Data,
+}
+
+/// The connections a role may hold per database on this router on top of `pool_size`, so
+/// that its traffic never takes the tenant's connections: one share for `platform`, one for
+/// the Data API's logins. Its size follows the route (`pool.platform`, `pool.data`); a
+/// connection out when it shrinks is dropped on its return instead of coming back as a permit.
+struct OutsideShare {
     permits: Semaphore,
     /// (size, permits still to drop as they come back).
     sizing: Mutex<(usize, usize)>,
 }
 
-impl PlatformShare {
+impl OutsideShare {
     fn new(size: usize) -> Self {
         Self { permits: Semaphore::new(size), sizing: Mutex::new((size, 0)) }
     }
@@ -74,8 +82,8 @@ impl PlatformShare {
     }
 }
 
-/// How long a `platform` client waits for one of those connections.
-const PLATFORM_WAIT: Duration = Duration::from_secs(2);
+/// How long a `platform` or Data API client waits for one of those connections.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(2);
 /// Longest a session-mode client waits for its share of the pool before the
 /// `53300` refusal: a slot frees up when another session client leaves, as
 /// during a router rollout.
@@ -135,8 +143,8 @@ pub struct SessionCtl {
     waker: AtomicWaker,
     /// Upstream generation of the attached server connection (0: none).
     pub attached_gen: AtomicU64,
-    /// Its server connection is a `platform` one, outside the pool's slots.
-    pub platform: std::sync::atomic::AtomicBool,
+    /// Its server connection is outside the pool's slots ([`Outside`]).
+    pub outside: std::sync::atomic::AtomicBool,
     /// The watcher's look at which the session last moved a byte.
     moved_at: AtomicU64,
     looks: crate::pressure::Looks,
@@ -199,6 +207,8 @@ impl SessionCtl {
 
 struct SessionEntry {
     login: Option<Arc<Login>>,
+    /// The role it is logged in upstream as.
+    role: Arc<str>,
     /// The `StoredKey` the client logged in with (none for trusted sessions).
     stored_key: Option<crate::scram::Key>,
     mode: PoolMode,
@@ -213,6 +223,10 @@ struct SessionEntry {
 ///   end, or once the old keys left the routes): [`KillReason::PasswordRotated`]. Session logins
 ///   keep their one password, and trusted sessions (`platform`, the console) have no keys.
 fn verdict(s: &SessionEntry, route: &DbRoute, now: SystemTime) -> Option<KillReason> {
+    // A Data API session ends when the API goes off or its login's keys leave the route.
+    if crate::routes::is_data_role(&s.role) && !route.serves_data(&s.role) {
+        return Some(KillReason::LoginRemoved);
+    }
     let login = s.login.as_ref()?;
     let current = match route.logins.get(&login.user) {
         Some(current) if current.role == login.role => current,
@@ -408,16 +422,17 @@ impl Drop for SessionSlotGuard<'_> {
     }
 }
 
-/// Gives a `platform` permit back unless defused.
-struct PlatformGuard<'a> {
+/// Gives a permit of a share outside `pool_size` back unless defused.
+struct OutsideGuard<'a> {
     pool: &'a DbPool,
+    which: Outside,
     armed: bool,
 }
 
-impl Drop for PlatformGuard<'_> {
+impl Drop for OutsideGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.pool.platform.give_back();
+            self.pool.share(self.which).give_back();
         }
     }
 }
@@ -447,8 +462,10 @@ pub struct DbPool {
     state: Mutex<PoolState>,
     welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
-    /// Free `platform` connections ([`PlatformShare`]).
-    platform: PlatformShare,
+    /// Free `platform` connections ([`OutsideShare`]).
+    platform: OutsideShare,
+    /// Free Data API connections ([`OutsideShare`]).
+    data: OutsideShare,
     /// Woken when a session-mode client gives its slot back.
     session_freed: Notify,
     pub stats: DbStats,
@@ -481,7 +498,8 @@ fn flags(route: &DbRoute) -> u8 {
 
 impl DbPool {
     fn new(route: Arc<DbRoute>) -> Self {
-        let platform = PlatformShare::new(route.platform_size);
+        let platform = OutsideShare::new(route.platform_size);
+        let data = OutsideShare::new(route.data_size);
         Self {
             db_ref: route.db_ref.as_str().into(),
             state: Mutex::new(PoolState {
@@ -498,6 +516,7 @@ impl DbPool {
             welcome: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             platform,
+            data,
             session_freed: Notify::new(),
             stats: DbStats::default(),
             definitions: Arc::default(),
@@ -546,11 +565,12 @@ impl DbPool {
         &self,
         id: u64,
         login: Option<Arc<Login>>,
+        role: Arc<str>,
         stored_key: Option<crate::scram::Key>,
         mode: PoolMode,
         ctl: Arc<SessionCtl>,
     ) -> Option<KillReason> {
-        let entry = SessionEntry { login, stored_key, mode, ctl: ctl.clone() };
+        let entry = SessionEntry { login, role, stored_key, mode, ctl: ctl.clone() };
         let route = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let route = self.route();
@@ -573,7 +593,7 @@ impl DbPool {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .filter(|s| s.ctl.attached_gen.load(Ordering::Acquire) != 0 && !s.ctl.platform.load(Ordering::Relaxed))
+            .filter(|s| s.ctl.attached_gen.load(Ordering::Acquire) != 0 && !s.ctl.outside.load(Ordering::Relaxed))
             .count();
         let st = self.lock();
         st.total.saturating_sub(st.idle.len() + attached)
@@ -624,6 +644,7 @@ impl DbPool {
             let mut st = self.lock();
             st.size = new.pool_size;
             self.platform.resize(new.platform_size);
+            self.data.resize(new.data_size);
             if upstream_changed {
                 st.upstream_gen += 1;
                 closing = std::mem::take(&mut st.idle);
@@ -659,6 +680,7 @@ impl DbPool {
             let mut st = self.lock();
             st.closed = true;
             self.platform.permits.close();
+            self.data.permits.close();
             st.total -= st.idle.len();
             (std::mem::take(&mut st.idle), std::mem::take(&mut st.waiters))
         };
@@ -805,25 +827,38 @@ impl DbPool {
         self.session_freed.notify_waiters();
     }
 
-    /// Takes a session-mode connection for the `platform` role: one of
-    /// the route's `pool.platform` of its own, not counted against `pool_size`, so the
-    /// tenant's pool is never touched. Waits up to [`PLATFORM_WAIT`] for a
-    /// free one ([`AcquireError::QueueTimeout`] after that).
-    pub async fn acquire_platform(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
-        match tokio::time::timeout(PLATFORM_WAIT, self.platform.permits.acquire()).await {
+    fn share(&self, which: Outside) -> &OutsideShare {
+        match which {
+            Outside::Platform => &self.platform,
+            Outside::Data => &self.data,
+        }
+    }
+
+    /// Takes a session-mode connection outside `pool_size`: one of the route's
+    /// `pool.platform` for the `platform` role, of its `pool.data` for the Data API's logins,
+    /// so the tenant's pool is never touched. Waits up to [`OUTSIDE_WAIT`] for a free one
+    /// ([`AcquireError::QueueTimeout`] after that). The connection belongs to its client alone
+    /// and is closed with it ([`Self::release_at`]).
+    pub async fn acquire_outside(
+        &self,
+        router: &Router,
+        role: &Arc<str>,
+        which: Outside,
+    ) -> Result<Conn, AcquireError> {
+        match tokio::time::timeout(OUTSIDE_WAIT, self.share(which).permits.acquire()).await {
             Ok(Ok(permit)) => permit.forget(),
             Ok(Err(_)) => return Err(AcquireError::Gone),
             Err(_) => return Err(AcquireError::QueueTimeout),
         }
         // Given back on an error, and if this future is dropped while it opens.
-        let mut permit = PlatformGuard { pool: self, armed: true };
+        let mut permit = OutsideGuard { pool: self, which, armed: true };
         self.wait_servable(router).await?;
         if self.lock().closed {
             return Err(AcquireError::Gone);
         }
         let mut conn = self.open(router, role).await?;
         permit.armed = false;
-        conn.platform = true;
+        conn.outside = Some(which);
         Ok(conn)
     }
 
@@ -834,10 +869,10 @@ impl DbPool {
 
     /// [`Self::release`], with the time at which it was used last.
     pub fn release_at(&self, mut conn: Conn, reusable: bool, now: Instant) {
-        if conn.platform {
+        if let Some(which) = conn.outside {
             // Session mode, held for the client's whole connection: closed
-            // rather than pooled, so no state carries over.
-            self.platform.give_back();
+            // rather than pooled, so no state (nor an answer still owed) carries over.
+            self.share(which).give_back();
             tokio::spawn(conn.terminate());
             return;
         }
@@ -1204,7 +1239,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{AcquireError, DbPool, PlatformShare, session_cap};
+    use super::{AcquireError, DbPool, OutsideShare, session_cap};
     use crate::routes::{DbRoute, DbStatus};
 
     fn pool(size: usize) -> Arc<DbPool> {
@@ -1216,6 +1251,7 @@ mod tests {
             pool_size: size,
             max_clients: 100,
             platform_size: 0,
+            data_size: 0,
             roles: HashMap::new(),
             logins: HashMap::new(),
             traffic: None,
@@ -1247,9 +1283,51 @@ mod tests {
         assert!(freed.elapsed() < Duration::from_millis(100), "woken by the release, not the 100 ms re-check");
     }
 
+    /// A Data API session ends when the API goes off (no `pool.data`) or its login's keys leave
+    /// the route; other trusted sessions are not touched by that.
+    #[test]
+    fn a_data_session_ends_when_the_api_goes_off() {
+        use super::{KillReason, SessionEntry, verdict};
+        let route = |data_size: usize, with_keys: bool| {
+            let mut roles = HashMap::new();
+            if with_keys {
+                roles.insert(
+                    "authenticator".to_owned(),
+                    crate::routes::RoleCreds { client_key: Default::default(), server_key: None, previous: None },
+                );
+            }
+            DbRoute {
+                db_ref: "aaaaaaaaaaaaaa".to_owned(),
+                database_id: "db".to_owned(),
+                status: DbStatus::Ready,
+                upstream: None,
+                pool_size: 5,
+                max_clients: 100,
+                platform_size: 2,
+                data_size,
+                roles,
+                logins: HashMap::new(),
+                traffic: None,
+            }
+        };
+        let session = |role: &str| SessionEntry {
+            login: None,
+            role: role.into(),
+            stored_key: None,
+            mode: crate::routes::PoolMode::Session,
+            ctl: Arc::default(),
+        };
+        let now = std::time::SystemTime::now();
+        let data = session("authenticator");
+        assert!(verdict(&data, &route(8, true), now).is_none(), "the API is on");
+        assert!(matches!(verdict(&data, &route(0, true), now), Some(KillReason::LoginRemoved)), "off");
+        assert!(matches!(verdict(&data, &route(8, false), now), Some(KillReason::LoginRemoved)), "no keys");
+        assert!(verdict(&session("readonly"), &route(0, false), now).is_none(), "the console stays");
+    }
+
     #[test]
     fn the_platform_share_follows_the_route_even_with_connections_out() {
-        let share = PlatformShare::new(2);
+        let share = OutsideShare::new(2);
         let taken = [share.permits.try_acquire().unwrap(), share.permits.try_acquire().unwrap()];
         taken.into_iter().for_each(|p| p.forget());
         share.resize(4);
@@ -1297,6 +1375,7 @@ mod tests {
             pool_size: size,
             max_clients: 100,
             platform_size: 0,
+            data_size: 0,
             roles: HashMap::new(),
             logins: HashMap::new(),
             traffic: None,
@@ -1322,7 +1401,7 @@ mod tests {
             rbuf: bytes::BytesMut::new(),
             received: 0,
             session: false,
-            platform: false,
+            outside: None,
             tightened: false,
             inode: 0,
         });

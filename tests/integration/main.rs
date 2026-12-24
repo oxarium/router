@@ -11,6 +11,7 @@
 
 mod auth;
 mod control;
+mod data;
 mod harness;
 mod memory;
 mod pooling;
@@ -82,6 +83,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         control::refused_client_certificates,
         control::relay_encryption_requests_are_declined,
         control::platform_role_trusted_only,
+        data::two_logins_on_the_data_listener_only,
+        data::data_cancel_timeouts_and_cap,
         wake::wake_and_coalescing,
         wake::wake_errors,
         wake::hold_during_restoring,

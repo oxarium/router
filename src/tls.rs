@@ -6,6 +6,8 @@
 //! * `control` listener: the router's service certificate as server
 //!   certificate; client certificates must chain to the fleet CA **and**
 //!   carry the SAN URI `urn:oxarium:control-plane`.
+//! * `data` listener: likewise, with the SAN URI
+//!   `urn:oxarium:service:data:<instance_id>` of an `oxa-data` instance.
 //! * Wake client: the agent's node certificate has no DNS/IP name, so the
 //!   chain is verified against the fleet CA and the SAN URI must be exactly
 //!   `urn:oxarium:node:<node_id>` of the node the routes point at.
@@ -26,6 +28,28 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 /// SAN URI the control plane's client certificate must carry.
 pub const CONTROL_PLANE_URI: &str = "urn:oxarium:control-plane";
+/// SAN URI prefix of an `oxa-data` instance's certificate (then its instance id).
+pub const DATA_SERVICE_PREFIX: &str = "urn:oxarium:service:data:";
+
+/// Which SAN URI a listener's client certificate must carry.
+#[derive(Debug, Clone, Copy)]
+pub enum SanRule {
+    /// Exactly this URI.
+    Exact(&'static str),
+    /// This prefix and then an instance id (1 to 64 of `[0-9A-Za-z-]`).
+    Instance(&'static str),
+}
+
+impl SanRule {
+    pub fn accepts(self, uri: &str) -> bool {
+        match self {
+            Self::Exact(want) => uri == want,
+            Self::Instance(prefix) => uri.strip_prefix(prefix).is_some_and(|id| {
+                !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+        }
+    }
+}
 
 /// The *ring* provider (static musl builds without cmake). See SECURITY.md.
 #[allow(deprecated)]
@@ -70,11 +94,29 @@ pub fn control_listener(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, Error> {
+    mtls_listener(roots, chain, key, SanRule::Exact(CONTROL_PLANE_URI))
+}
+
+/// Server configuration for the `data` listener: `oxa-data` instances only.
+pub fn data_listener(
+    roots: Arc<RootCertStore>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, Error> {
+    mtls_listener(roots, chain, key, SanRule::Instance(DATA_SERVICE_PREFIX))
+}
+
+fn mtls_listener(
+    roots: Arc<RootCertStore>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    rule: SanRule,
+) -> Result<ServerConfig, Error> {
     let provider = provider();
     let inner = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .map_err(|e| Error::General(format!("client verifier: {e}")))?;
-    let verifier = Arc::new(RequireSanUri { inner, uri: CONTROL_PLANE_URI });
+    let verifier = Arc::new(RequireSanUri { inner, rule });
     ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
@@ -106,7 +148,7 @@ pub fn wake_client(
 #[derive(Debug)]
 pub struct RequireSanUri {
     inner: Arc<dyn ClientCertVerifier>,
-    uri: &'static str,
+    rule: SanRule,
 }
 
 impl ClientCertVerifier for RequireSanUri {
@@ -129,7 +171,7 @@ impl ClientCertVerifier for RequireSanUri {
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
         let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
-        if san_uris(end_entity.as_ref()).iter().any(|u| u == self.uri) {
+        if san_uris(end_entity.as_ref()).iter().any(|u| self.rule.accepts(u)) {
             Ok(verified)
         } else {
             Err(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
@@ -244,5 +286,33 @@ impl ServerCertVerifier for NodeCertVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn san_rules() {
+        let control = SanRule::Exact(CONTROL_PLANE_URI);
+        assert!(control.accepts("urn:oxarium:control-plane"));
+        assert!(!control.accepts("urn:oxarium:service:data:0193a1b2-c3d4"));
+        let data = SanRule::Instance(DATA_SERVICE_PREFIX);
+        assert!(data.accepts("urn:oxarium:service:data:0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"));
+        for other in [
+            "urn:oxarium:control-plane",
+            "urn:oxarium:service:data:",
+            "urn:oxarium:service:data",
+            "urn:oxarium:service:db-router:0193a1b2",
+            "urn:oxarium:service:analytics:0193a1b2",
+            "urn:oxarium:node:0193a1b2",
+            "urn:oxarium:service:data:0193/../x",
+            "urn:oxarium:service:data:0193 a",
+            "URN:OXARIUM:SERVICE:DATA:0193",
+        ] {
+            assert!(!data.accepts(other), "{other}");
+        }
+        assert!(!data.accepts(&format!("{DATA_SERVICE_PREFIX}{}", "a".repeat(65))));
     }
 }

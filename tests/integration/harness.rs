@@ -84,6 +84,7 @@ impl Env {
             }),
             pool_size,
             max_clients: 200,
+            data_pool: 0,
             roles: self.role_keys(),
             logins,
             role_server_keys: true,
@@ -113,6 +114,7 @@ impl Env {
             ("OXARIUM_IDENTITY_DIR", &dir.to_string_lossy()),
             ("OXARIUM_ROUTER_PG_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_CONTROL_LISTEN", "127.0.0.1:0"),
+            ("OXARIUM_ROUTER_DATA_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_HEALTH_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_REPORT_INTERVAL_MS", "500"),
             ("OXARIUM_ROUTER_ROUTES_WAIT_S", "30"),
@@ -127,9 +129,10 @@ impl Env {
         let listeners = oxarium_router::Listeners::bind(&config).await.map_err(|e| e.to_string())?;
         let pg = listeners.pg.local_addr().map_err(|e| e.to_string())?;
         let control = listeners.control.local_addr().map_err(|e| e.to_string())?;
+        let data = listeners.data.as_ref().ok_or("no data listener")?.local_addr().map_err(|e| e.to_string())?;
         let health = listeners.health_addr().map_err(|e| e.to_string())?;
         let router = oxarium_router::start(config, listeners);
-        let handle = RouterHandle { router, pg, control, health, service };
+        let handle = RouterHandle { router, pg, control, data, health, service };
         handle.wait_generation(self.cp.generation()).await?;
         Ok(handle)
     }
@@ -149,6 +152,7 @@ pub struct RouterHandle {
     pub router: Arc<Router>,
     pub pg: SocketAddr,
     pub control: SocketAddr,
+    pub data: SocketAddr,
     pub health: SocketAddr,
     pub service: Leaf,
 }
@@ -255,6 +259,22 @@ pub async fn control_connect(
 ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     use tokio::io::AsyncWriteExt;
     let tcp = TcpStream::connect(h.control).await?;
+    let name = rustls::pki_types::ServerName::try_from(ROUTER_DNS).map_err(std::io::Error::other)?;
+    let mut tls = control_tls(pki, client).connect(name, tcp).await?;
+    tls.write_all(preamble.as_bytes()).await?;
+    tls.write_all(b"\n").await?;
+    Ok(tls)
+}
+
+/// A TLS connection to a router's `data` listener, its preamble written.
+pub async fn data_connect(
+    h: &RouterHandle,
+    pki: &TestPki,
+    client: Option<&Leaf>,
+    preamble: &str,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    use tokio::io::AsyncWriteExt;
+    let tcp = TcpStream::connect(h.data).await?;
     let name = rustls::pki_types::ServerName::try_from(ROUTER_DNS).map_err(std::io::Error::other)?;
     let mut tls = control_tls(pki, client).connect(name, tcp).await?;
     tls.write_all(preamble.as_bytes()).await?;

@@ -93,6 +93,8 @@ pub struct DbSpec {
     pub upstream: Option<UpstreamSpec>,
     pub pool_size: u32,
     pub max_clients: u32,
+    /// `pool.data` (the Data API on); 0: left out.
+    pub data_pool: u32,
     /// Role name → keys of the upstream role.
     pub roles: Vec<(String, Keys)>,
     pub logins: Vec<LoginSpec>,
@@ -161,7 +163,11 @@ impl DbSpec {
             "database_id": format!("db-{}", self.db_ref),
             "status": self.status,
             "upstream": upstream,
-            "pool": { "size": self.pool_size, "max_clients": self.max_clients },
+            "pool": if self.data_pool > 0 {
+                json!({ "size": self.pool_size, "max_clients": self.max_clients, "data": self.data_pool })
+            } else {
+                json!({ "size": self.pool_size, "max_clients": self.max_clients })
+            },
             "roles": Value::Object(roles),
             "logins": logins,
             "traffic": self.traffic,

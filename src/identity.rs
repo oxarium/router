@@ -36,6 +36,7 @@ type FileStamp = (u64, u64, u64, i64, i64);
 pub struct Identity {
     pub cp_client: Arc<ClientConfig>,
     pub control_server: Arc<ServerConfig>,
+    pub data_server: Arc<ServerConfig>,
     anchors: Arc<Vec<rustls::pki_types::TrustAnchor<'static>>>,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -75,11 +76,14 @@ impl Identity {
         let roots = Arc::new(roots);
         let cp_client = tls::control_plane_client(roots.clone(), chain.clone(), key.clone_key())
             .map_err(|e| IdentityError(format!("client TLS configuration: {e}")))?;
-        let control_server = tls::control_listener(roots, chain.clone(), key.clone_key())
+        let control_server = tls::control_listener(roots.clone(), chain.clone(), key.clone_key())
             .map_err(|e| IdentityError(format!("control listener TLS configuration: {e}")))?;
+        let data_server = tls::data_listener(roots, chain.clone(), key.clone_key())
+            .map_err(|e| IdentityError(format!("data listener TLS configuration: {e}")))?;
         Ok(Self {
             cp_client: Arc::new(cp_client),
             control_server: Arc::new(control_server),
+            data_server: Arc::new(data_server),
             anchors: Arc::new(anchors),
             chain,
             key,

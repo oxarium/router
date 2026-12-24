@@ -46,6 +46,8 @@ use crate::router::Router;
 pub struct Listeners {
     pub pg: TcpListener,
     pub control: TcpListener,
+    /// The `data` listener (`None` without an address for it).
+    pub data: Option<TcpListener>,
     /// The health listener, or its address while the previous router still
     /// holds it (bound when it lets go).
     pub health: Result<TcpListener, SocketAddr>,
@@ -55,6 +57,7 @@ impl Listeners {
     pub async fn bind(config: &Config) -> std::io::Result<Self> {
         let pg = bind(config.pg_listen)?;
         let control = bind(config.control_listen)?;
+        let data = config.data_listen.map(bind).transpose()?;
         let health = match bind_exclusive(config.health_listen) {
             Ok(listener) => Ok(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -63,7 +66,7 @@ impl Listeners {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self { pg, control, health })
+        Ok(Self { pg, control, data, health })
     }
 
     /// The health listener's address (the configured one while it waits).
@@ -135,6 +138,9 @@ pub fn start(config: Config, listeners: Listeners) -> Arc<Router> {
     background(&router, router.clone().run_pressure());
     tokio::spawn(listener::run_pg(router.clone(), listeners.pg));
     tokio::spawn(listener::run_control(router.clone(), listeners.control));
+    if let Some(data) = listeners.data {
+        tokio::spawn(listener::run_data(router.clone(), data));
+    }
     let health_router = router.clone();
     background(&router, async move {
         let listener = match listeners.health {
@@ -189,12 +195,12 @@ async fn identity_refresher(router: Arc<Router>) {
 pub async fn shutdown(router: &Arc<Router>) {
     router.begin_shutdown();
     let deadline = tokio::time::Instant::now() + router.config.shutdown_grace;
-    while router.connections.load(std::sync::atomic::Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+    while router.all_connections() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     router.pools.kill_all(pool::KillReason::Shutdown);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while router.connections.load(std::sync::atomic::Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+    while router.all_connections() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     router.pools.close_all_idle();

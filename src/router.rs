@@ -28,8 +28,10 @@ pub struct Router {
     pub budget: Arc<Budget>,
     /// Memory for what stays: statement definitions and their names; a database gets half.
     pub stays: Arc<Budget>,
-    /// Client connections (authenticated or not).
+    /// Client connections (authenticated or not) on `pg` and `control`.
     pub connections: AtomicUsize,
+    /// Connections on the `data` listener, counted apart (`max_data_connections`).
+    pub data_connections: AtomicUsize,
     /// What memory is really used (crate::pressure).
     pub pressure: crate::pressure::Pressure,
     /// Client connections by address (crate::budget::Source), those that have one.
@@ -58,6 +60,7 @@ impl Router {
             budget: Budget::new(config.buffer_budget_bytes),
             stays: Budget::without_reserve(config.statement_budget_bytes),
             connections: AtomicUsize::new(0),
+            data_connections: AtomicUsize::new(0),
             pressure: crate::pressure::Pressure::default(),
             connections_by_source: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
@@ -131,6 +134,11 @@ impl Router {
         }
     }
 
+    /// Client connections on every listener.
+    pub fn all_connections(&self) -> usize {
+        self.connections.load(Ordering::Acquire) + self.data_connections.load(Ordering::Acquire)
+    }
+
     /// Watches what memory is really used and sets the pressure level (crate::pressure): every
     /// tick while there are client connections, nothing while there are none.
     pub async fn run_pressure(self: Arc<Self>) {
@@ -139,7 +147,7 @@ impl Router {
         let mut hysteresis = Hysteresis::default();
         let mut last_shed: Option<std::time::Instant> = None;
         loop {
-            if self.connections.load(Ordering::Acquire) == 0 && hysteresis.level() == Level::Calm {
+            if self.all_connections() == 0 && hysteresis.level() == Level::Calm {
                 self.pressure.woken().await;
             }
             tokio::time::sleep(TICK).await;

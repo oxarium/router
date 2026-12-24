@@ -94,9 +94,9 @@ pub struct ServerConn {
     /// Held by a session-mode client (counted against the pool's session
     /// cap until released).
     pub session: bool,
-    /// Opened for the `platform` role outside the pool's size; closed on
-    /// release and its slot returned to [`crate::pool::DbPool`]'s platform cap.
-    pub platform: bool,
+    /// Opened outside the pool's size (for `platform` or a Data API login); closed on
+    /// release and its slot returned to that share of [`crate::pool::DbPool`].
+    pub outside: Option<crate::pool::Outside>,
     /// Its receive buffer was bounded under pressure, for the socket's life
     /// (crate::sockopt::SERVER_RECEIVE_BUFFER): replaced in calm.
     pub tightened: bool,
@@ -346,7 +346,7 @@ async fn startup(
                     rbuf: BytesMut::new(),
                     received: 0,
                     session: false,
-                    platform: false,
+                    outside: None,
                     tightened: false,
                     inode: 0,
                 }));

@@ -25,8 +25,9 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::budget::Source;
+use crate::cancel::Scope;
 use crate::params::{self, ParamMap};
-use crate::pool::{AcquireError, Asked, DbPool, KillReason, SessionCtl};
+use crate::pool::{AcquireError, Asked, DbPool, KillReason, Outside, SessionCtl};
 use crate::prepared::ClientStatements;
 use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
@@ -49,6 +50,19 @@ pub enum Entry {
     Relay { db_ref: String },
     /// `control` listener, `trusted` preamble: no client authentication.
     Trusted { db_ref: String, role: String },
+    /// `data` listener (`oxa-data`): no client authentication; upstream as one of the Data API's
+    /// two logins, for a database with the API on.
+    Data { db_ref: String, login: String },
+}
+
+impl Entry {
+    /// Where the client's cancel key is honoured.
+    fn scope(&self) -> Scope {
+        match self {
+            Self::Data { .. } => Scope::Data,
+            Self::Pg | Self::Relay { .. } | Self::Trusted { .. } => Scope::Fleet,
+        }
+    }
 }
 
 /// The handshake ended without a session (error sent, cancel handled,
@@ -192,7 +206,7 @@ async fn handshake<C: ClientIo>(
                 }
             }
             StartupPacket::Cancel(key) => {
-                router.cancels.cancel(key.pid, &key.secret).await;
+                router.cancels.cancel(key.pid, &key.secret, entry.scope()).await;
                 return Err(End);
             }
             StartupPacket::Startup(s) => break s,
@@ -229,6 +243,23 @@ async fn handshake<C: ClientIo>(
             login: None,
             stored_key: None,
             role: role.as_str().into(),
+            mode: PoolMode::Session,
+            startup,
+        });
+    }
+
+    if let Entry::Data { db_ref, login } = entry {
+        // An unknown ref and one without the API answer the same.
+        let Some(route) = router.routes.get(db_ref).filter(|r| r.serves_data(login)) else {
+            fatal(io, out, "28000", "the Data API is not on for this database").await;
+            return Err(End);
+        };
+        backend::put_auth_ok(out);
+        return Ok(LoggedIn {
+            route,
+            login: None,
+            stored_key: None,
+            role: login.as_str().into(),
             mode: PoolMode::Session,
             startup,
         });
@@ -508,6 +539,20 @@ pub async fn serve<C: ClientIo>(router: Arc<Router>, io: C, peer: SocketAddr, en
     }
 }
 
+/// The `data` listener's `{"mode":"cancel"}`: one `CancelRequest`, for a key that listener
+/// gave, and nothing else.
+pub async fn serve_cancel<C: ClientIo>(router: &Router, mut io: C, mut cin: BytesMut) {
+    let mut out = BytesMut::new();
+    let read = Box::pin(tokio::time::timeout(router.config.auth_timeout, read_startup(&mut io, &mut cin, &mut out)));
+    match read.await {
+        Ok(Ok(StartupPacket::Cancel(key))) => {
+            router.cancels.cancel(key.pid, &key.secret, Scope::Data).await;
+        }
+        Ok(Ok(_)) => fatal(&mut io, &mut out, "08P01", "cancel mode takes a CancelRequest only").await,
+        Ok(Err(End)) | Err(_) => {}
+    }
+}
+
 /// What a connected client keeps for the data path. Dropping it unregisters
 /// the session and releases its client slot.
 struct Session<C> {
@@ -517,7 +562,9 @@ struct Session<C> {
     role: Arc<str>,
     login: Option<Arc<Login>>,
     _registered: Registered,
-    _slot: ClientSlot,
+    /// Counted against `max_clients` (not a Data API session: those have `pool.data` and the
+    /// `data` listener's cap).
+    _slot: Option<ClientSlot>,
     pool: Arc<DbPool>,
     /// The client's address as the budget counts it (`None`: the control plane's console).
     source: Option<Source>,
@@ -539,6 +586,7 @@ async fn setup<C: ClientIo>(
 ) -> Option<Session<C>> {
     let router = router.clone();
     let source = matches!(entry, Entry::Pg).then(|| Source::of(peer.ip()));
+    let scope = entry.scope();
     let mut out = BytesMut::new();
     let logged =
         // Large, short-lived futures are boxed so that the session future,
@@ -562,7 +610,9 @@ async fn setup<C: ClientIo>(
         fatal(&mut io, &mut out, "57P03", "the database is starting or unavailable, retry shortly").await;
         return None;
     };
-    let slot = {
+    let slot = if scope == Scope::Data {
+        None
+    } else {
         let n = pool.stats.clients.fetch_add(1, Ordering::AcqRel) + 1;
         let guard = ClientSlot(pool.clone());
         if n > pool.max_clients() {
@@ -570,7 +620,7 @@ async fn setup<C: ClientIo>(
             fatal(&mut io, &mut out, "53300", "too many clients for this database").await;
             return None;
         }
-        guard
+        Some(guard)
     };
     let client_params = match classify_params(&startup, mode) {
         Ok(p) => p,
@@ -582,7 +632,7 @@ async fn setup<C: ClientIo>(
     let ctl = Arc::new(SessionCtl::new(router.pressure.looks.clone()));
     ctl.client_inode.store(crate::sockopt::inode(io.tcp()), std::sync::atomic::Ordering::Relaxed);
     let session_id = router.next_session_id();
-    let verdict = pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
+    let verdict = pool.register_session(session_id, login.clone(), role.clone(), stored_key, mode, ctl.clone());
     // After it is registered: a level the watcher sets meanwhile reaches it either way.
     ctl.set_level(router.pressure.level());
     let registered = Registered { pool: pool.clone(), id: session_id };
@@ -593,7 +643,7 @@ async fn setup<C: ClientIo>(
         fatal(&mut io, &mut out, code, message).await;
         return None;
     }
-    let cancel = router.cancels.register();
+    let cancel = router.cancels.register(scope);
     let label = login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
     tracing::debug!(db_ref = %pool.db_ref, login = label, role = %role, ?mode, %peer, "client connected");
 
@@ -635,7 +685,9 @@ async fn setup<C: ClientIo>(
         }
         PoolMode::Session => {
             let acquired = if &*role == routes::PLATFORM_ROLE {
-                Box::pin(pool.acquire_platform(&router, &role)).await
+                Box::pin(pool.acquire_outside(&router, &role, Outside::Platform)).await
+            } else if routes::is_data_role(&role) {
+                Box::pin(pool.acquire_outside(&router, &role, Outside::Data)).await
             } else {
                 Box::pin(pool.acquire_session(&router, &role)).await
             };
@@ -648,7 +700,7 @@ async fn setup<C: ClientIo>(
                     return None;
                 }
             };
-            ctl.platform.store(conn.platform, Ordering::Relaxed);
+            ctl.outside.store(conn.outside.is_some(), Ordering::Relaxed);
             ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
             cancel.key.attach(conn.cancel.clone());
             let mut statements: Vec<String> = Vec::new();

@@ -72,6 +72,8 @@ struct Stack {
     router_pg: SocketAddr,
     router_health: SocketAddr,
     router_control: SocketAddr,
+    /// The `data` listener (`oxa-data`).
+    router_data: SocketAddr,
     dir: PathBuf,
 }
 
@@ -153,9 +155,10 @@ impl Stack {
         let kernel_mb: u64 = args.get("kernel-mb", 0u64);
         let container = memory_mb.map(|_| format!("{}{}-router", docker::NAME_PREFIX, std::process::id()));
         let mut attempt = 0;
-        let (router, router_pg, router_control, router_health) = loop {
+        let (router, router_pg, router_control, router_data, router_health) = loop {
             attempt += 1;
-            let (router_pg, router_control, router_health) = (free_port(), free_port(), free_port());
+            let (router_pg, router_control, router_data, router_health) =
+                (free_port(), free_port(), free_port(), free_port());
             let mut env: Vec<(String, String)> = vec![
                 ("OXARIUM_NODE_ID".into(), "node-1".into()),
                 ("OXARIUM_INSTANCE_ID".into(), "devstack-router".into()),
@@ -163,6 +166,7 @@ impl Stack {
                 ("OXARIUM_IDENTITY_DIR".into(), dir.join("identity").display().to_string()),
                 ("OXARIUM_ROUTER_PG_LISTEN".into(), router_pg.to_string()),
                 ("OXARIUM_ROUTER_CONTROL_LISTEN".into(), router_control.to_string()),
+                ("OXARIUM_ROUTER_DATA_LISTEN".into(), router_data.to_string()),
                 ("OXARIUM_ROUTER_HEALTH_LISTEN".into(), router_health.to_string()),
                 ("OXARIUM_ROUTER_LOG".into(), args.string("router-log").unwrap_or_else(|| "warn".into())),
                 ("OXARIUM_ROUTER_LOG_FORMAT".into(), "text".into()),
@@ -202,14 +206,27 @@ impl Stack {
             let mut router = command.stdin(Stdio::null()).kill_on_drop(true).spawn().unwrap();
             ROUTER_PID.store(router.id().unwrap_or(0), Ordering::SeqCst);
             if wait_health(&mut router, router_health).await {
-                break (router, router_pg, router_control, router_health);
+                break (router, router_pg, router_control, router_data, router_health);
             }
             ROUTER_PID.store(0, Ordering::SeqCst);
             let _ = router.kill().await;
             assert!(attempt < 5, "router did not become healthy");
             eprintln!("router did not start (attempt {attempt}); retrying with other ports");
         };
-        Self { pg, pg_bridge, pki, cp, roles, router, container, router_pg, router_health, router_control, dir }
+        Self {
+            pg,
+            pg_bridge,
+            pki,
+            cp,
+            roles,
+            router,
+            container,
+            router_pg,
+            router_health,
+            router_control,
+            router_data,
+            dir,
+        }
     }
 
     async fn health(&self) -> Option<serde_json::Value> {
@@ -257,6 +274,7 @@ impl Stack {
             }),
             pool_size,
             max_clients: 200,
+            data_pool: 0,
             roles: self.roles.clone(),
             logins,
             role_server_keys: true,
@@ -419,7 +437,7 @@ async fn serve(args: &Args) {
         std::fs::write(&file, &vars).unwrap();
     }
     print!("{vars}");
-    let _ = (stack.router_control, &stack.pki);
+    let _ = (stack.router_control, stack.router_data, &stack.pki);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
