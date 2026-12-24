@@ -377,6 +377,10 @@ impl<C: ClientIo> Pump<C> {
     }
 
     pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, PumpError>> {
+        // One registration per poll: whatever ends the session after it wakes the task again.
+        if let Some(reason) = self.ctl.poll_killed(cx) {
+            return Poll::Ready(Ok(Event::Killed(reason)));
+        }
         self.apply_level();
         let mut moved = false;
         let result = self.poll_inner(cx, &mut moved);
@@ -386,7 +390,7 @@ impl<C: ClientIo> Pump<C> {
 
     fn poll_inner(&mut self, cx: &mut Context<'_>, moved: &mut bool) -> Poll<Result<Event, PumpError>> {
         loop {
-            if let Some(reason) = self.ctl.poll_killed(cx) {
+            if let Some(reason) = self.ctl.killed() {
                 return Poll::Ready(Ok(Event::Killed(reason)));
             }
             if let Some(timer) = self.hold_timer.as_mut()
