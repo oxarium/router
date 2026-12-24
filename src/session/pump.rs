@@ -28,7 +28,7 @@ use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_parse, parse_target};
 use crate::protocol::{ProtocolError, read_header};
 use crate::routes::PoolMode;
-use crate::server::ServerConn;
+use crate::server::Conn;
 
 /// A client transport. TCP clients can wait for readability without a
 /// buffer; other transports (TLS) are simply read.
@@ -181,7 +181,7 @@ pub struct Pump<C> {
     pub client: C,
     pub cin: BytesMut,
     pub cout: BytesMut,
-    pub server: Option<ServerConn>,
+    pub server: Option<Conn>,
     pub tracker: Tracker,
     pub cs: ClientState,
     pub mode: PoolMode,
@@ -274,7 +274,7 @@ impl<C: ClientIo> Pump<C> {
     }
 
     /// Attaches a server connection with a fresh tracker.
-    pub fn attach(&mut self, mut conn: ServerConn) {
+    pub fn attach(&mut self, mut conn: Conn) {
         self.tracker = Tracker::new();
         self.s_stream_left = 0;
         if self.applied >= crate::pressure::Level::Tight && !conn.tightened {
@@ -285,7 +285,7 @@ impl<C: ClientIo> Pump<C> {
         self.server = Some(conn);
     }
 
-    pub fn detach(&mut self) -> Option<ServerConn> {
+    pub fn detach(&mut self) -> Option<Conn> {
         self.ctl.server_inode.store(0, Ordering::Relaxed);
         self.server.take()
     }

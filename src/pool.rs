@@ -26,7 +26,7 @@ use crate::params::ParamMap;
 use crate::protocol::backend::ErrorFields;
 use crate::router::Router;
 use crate::routes::{DbRoute, DbStatus, Login, PoolMode, Snapshot};
-use crate::server::{self, ConnectError, ServerConn};
+use crate::server::{self, Conn, ConnectError};
 use crate::wake::WakeOutcome;
 
 /// Idle connections unused for longer are checked before reuse.
@@ -225,7 +225,7 @@ pub enum AcquireError {
 }
 
 enum Grant {
-    Conn(Box<ServerConn>),
+    Conn(Conn),
     Slot,
 }
 
@@ -238,7 +238,7 @@ struct PoolState {
     size: usize,
     /// Connections open or being opened.
     total: usize,
-    idle: Vec<ServerConn>,
+    idle: Vec<Conn>,
     waiters: VecDeque<Waiter>,
     upstream_gen: u64,
     closed: bool,
@@ -325,7 +325,7 @@ impl Drop for GrantGuard<'_> {
         self.rx.close();
         match self.rx.try_recv() {
             // As if its session had used it: the next waiter gets it.
-            Ok(Grant::Conn(c)) => self.pool.release(*c, true),
+            Ok(Grant::Conn(c)) => self.pool.release(c, true),
             Ok(Grant::Slot) => {
                 let mut st = self.pool.lock();
                 st.total = st.total.saturating_sub(1);
@@ -584,7 +584,7 @@ impl DbPool {
     // ---- acquire / release ---------------------------------------------------
 
     /// Takes a server connection for `role`.
-    pub async fn acquire(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+    pub async fn acquire(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         let deadline = tokio::time::Instant::now() + router.config.queue_timeout;
         self.wait_servable(router).await?;
         loop {
@@ -634,14 +634,14 @@ impl DbPool {
                     return self.open_counted(router, role).await;
                 }
                 Step::Wait(mut waiting) => match tokio::time::timeout_at(deadline, &mut waiting.rx).await {
-                    Ok(Ok(Grant::Conn(c))) => return Ok(*c),
+                    Ok(Ok(Grant::Conn(c))) => return Ok(c),
                     Ok(Ok(Grant::Slot)) => return self.open_counted(router, role).await,
                     Ok(Err(_)) => continue,
                     Err(_) => {
                         // A grant sent just as the time ran out is used, not given back.
                         waiting.rx.close();
                         return match waiting.rx.try_recv() {
-                            Ok(Grant::Conn(c)) => Ok(*c),
+                            Ok(Grant::Conn(c)) => Ok(c),
                             Ok(Grant::Slot) => self.open_counted(router, role).await,
                             Err(_) => Err(AcquireError::QueueTimeout),
                         };
@@ -655,7 +655,7 @@ impl DbPool {
     /// until it disconnects. While session clients already hold
     /// [`session_cap`] connections it waits up to [`SESSION_WAIT`] for one
     /// to leave, then refuses with [`AcquireError::SessionLimit`].
-    pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+    pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         self.take_session_slot(SESSION_WAIT).await?;
         // Given back on an error, and if this future is dropped while it waits.
         let mut slot = SessionSlotGuard { pool: self, armed: true };
@@ -701,7 +701,7 @@ impl DbPool {
     /// the route's `pool.platform` of its own, not counted against `pool_size`, so the
     /// tenant's pool is never touched. Waits up to [`PLATFORM_WAIT`] for a
     /// free one ([`AcquireError::QueueTimeout`] after that).
-    pub async fn acquire_platform(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+    pub async fn acquire_platform(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         match tokio::time::timeout(PLATFORM_WAIT, self.platform.permits.acquire()).await {
             Ok(Ok(permit)) => permit.forget(),
             Ok(Err(_)) => return Err(AcquireError::Gone),
@@ -720,7 +720,7 @@ impl DbPool {
     }
 
     /// Returns a connection. `reusable`: its state is known to be clean.
-    pub fn release(&self, mut conn: ServerConn, reusable: bool) {
+    pub fn release(&self, mut conn: Conn, reusable: bool) {
         if conn.platform {
             // Session mode, held for the client's whole connection: closed
             // rather than pooled, so no state carries over.
@@ -749,9 +749,9 @@ impl DbPool {
                     }
                     let Some(c) = conn.take() else { break };
                     if w.role == c.role {
-                        match w.tx.send(Grant::Conn(Box::new(c))) {
+                        match w.tx.send(Grant::Conn(c)) {
                             Ok(()) => break,
-                            Err(Grant::Conn(c)) => conn = Some(*c),
+                            Err(Grant::Conn(c)) => conn = Some(c),
                             Err(Grant::Slot) => {}
                         }
                     } else {
@@ -777,7 +777,7 @@ impl DbPool {
     /// Closes idle connections unused for `max_idle`. Returns how many.
     pub fn reap_idle(&self, max_idle: Duration) -> usize {
         let now = Instant::now();
-        let closing: Vec<ServerConn> = {
+        let closing: Vec<Conn> = {
             let mut st = self.lock();
             let (keep, close): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut st.idle).into_iter().partition(|c| now.duration_since(c.last_used) < max_idle);
@@ -830,7 +830,7 @@ impl DbPool {
         }
     }
 
-    async fn open_counted(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+    async fn open_counted(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         let mut guard = SlotGuard { pool: self, armed: true };
         let conn = self.open(router, role).await?;
         guard.armed = false;
@@ -864,7 +864,7 @@ impl DbPool {
     }
 
     /// Opens a connection, waking or holding as the route requires.
-    async fn open(&self, router: &Router, role: &Arc<str>) -> Result<ServerConn, AcquireError> {
+    async fn open(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         let cfg = &router.config;
         let started = Instant::now();
         let hold_deadline = tokio::time::Instant::now() + cfg.hold_timeout;
@@ -1006,8 +1006,8 @@ async fn wait_change(rx: &mut tokio::sync::watch::Receiver<u64>, deadline: tokio
 }
 
 enum Step<'a> {
-    Got(ServerConn),
-    Open(Option<ServerConn>),
+    Got(Conn),
+    Open(Option<Conn>),
     Wait(GrantGuard<'a>),
 }
 
@@ -1190,12 +1190,12 @@ mod tests {
     }
 
     /// A server connection of `role` over a local socket pair.
-    async fn conn(role: &Arc<str>) -> (super::ServerConn, tokio::net::TcpStream) {
+    async fn conn(role: &Arc<str>) -> (super::Conn, tokio::net::TcpStream) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (peer, _) = l.accept().await.unwrap();
-        let conn = super::ServerConn {
+        let conn = Box::new(crate::server::ServerConn {
             stream,
             role: role.clone(),
             addr,
@@ -1208,7 +1208,7 @@ mod tests {
             platform: false,
             tightened: false,
             inode: 0,
-        };
+        });
         (conn, peer)
     }
 

@@ -34,7 +34,7 @@ use crate::protocol::{self as proto, MAX_AUTH_MESSAGE_LEN};
 use crate::router::Router;
 use crate::routes::{self, DbRoute, Login, PoolMode};
 use crate::scram;
-use crate::server::ServerConn;
+use crate::server::{Conn, ServerConn};
 use pump::{ClientIo, Event, Pump, PumpError};
 use tracker::ClientState;
 
@@ -597,7 +597,7 @@ async fn setup<C: ClientIo>(
         max_statements: router.config.prepared_per_client,
         max_server_statements: router.config.prepared_per_server,
     };
-    let mut attached: Option<ServerConn> = None;
+    let mut attached: Option<Conn> = None;
     match mode {
         PoolMode::Transaction => {
             let welcome = match pool.welcome(&role) {
@@ -714,8 +714,8 @@ enum Ended {
 /// value of the `match` over it lives across the awaits in its arms, in every idle session.
 async fn until_killed(
     ctl: &SessionCtl,
-    work: impl std::future::Future<Output = Result<ServerConn, AcquireError>>,
-) -> Result<ServerConn, AcquireError> {
+    work: impl std::future::Future<Output = Result<Conn, AcquireError>>,
+) -> Result<Conn, AcquireError> {
     let kill = std::future::poll_fn(|cx| match ctl.poll_killed(cx) {
         Some(reason) => std::task::Poll::Ready(reason),
         None => std::task::Poll::Pending,

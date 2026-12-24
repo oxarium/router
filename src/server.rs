@@ -98,6 +98,10 @@ pub struct ServerConn {
     pub inode: u64,
 }
 
+/// A server connection as the pool, a waiter and a session hand it on, several times per
+/// transaction: a pointer moves, not the 400 bytes behind it.
+pub type Conn = Box<ServerConn>;
+
 impl fmt::Debug for ServerConn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConn").field("role", &self.role).field("addr", &self.addr).finish_non_exhaustive()
@@ -177,7 +181,7 @@ pub async fn connect(
     connect_timeout: Duration,
     startup_timeout: Duration,
     tight: bool,
-) -> Result<ServerConn, ConnectError> {
+) -> Result<Conn, ConnectError> {
     let stream = match tokio::time::timeout(connect_timeout, crate::sockopt::connect_server(addr, tight)).await {
         Err(_) => return Err(ConnectError::Unreachable(std::io::ErrorKind::TimedOut.into())),
         Ok(Err(e)) if is_unreachable(&e) => return Err(ConnectError::Unreachable(e)),
@@ -203,7 +207,7 @@ async fn startup(
     role: &Arc<str>,
     creds: &RoleCreds,
     upstream_gen: u64,
-) -> Result<ServerConn, ConnectError> {
+) -> Result<Conn, ConnectError> {
     let packet = startup::build_startup(&[("user", role), ("database", "main")]);
     match stream.write_all(&packet).await {
         Ok(()) => {}
@@ -303,7 +307,7 @@ async fn startup(
                     return Err(ConnectError::Protocol("unexpected data after ReadyForQuery"));
                 }
                 let (pid, secret) = key.ok_or(ConnectError::Protocol("no BackendKeyData"))?;
-                return Ok(ServerConn {
+                return Ok(Box::new(ServerConn {
                     stream,
                     role: role.clone(),
                     addr,
@@ -321,7 +325,7 @@ async fn startup(
                     platform: false,
                     tightened: false,
                     inode: 0,
-                });
+                }));
             }
             _ => return Err(ConnectError::Protocol("unexpected message during startup")),
         }
