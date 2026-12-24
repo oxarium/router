@@ -137,8 +137,9 @@ pub struct SessionCtl {
     pub attached_gen: AtomicU64,
     /// Its server connection is a `platform` one, outside the pool's slots.
     pub platform: std::sync::atomic::AtomicBool,
-    /// When the session last moved a byte (crate::pressure::Pressure::now_ms).
-    pub moved_ms: AtomicU64,
+    /// The watcher's look at which the session last moved a byte.
+    moved_at: AtomicU64,
+    looks: crate::pressure::Looks,
     /// What the router queues for the session (its buffers both ways).
     pub queued: AtomicUsize,
     /// The inodes of its client socket and of its attached server socket (0: none).
@@ -149,6 +150,23 @@ pub struct SessionCtl {
 }
 
 impl SessionCtl {
+    /// For a session that moves now, by `looks` ([`crate::pressure::Pressure`]).
+    pub fn new(looks: crate::pressure::Looks) -> Self {
+        let ctl = Self { looks, ..Self::default() };
+        ctl.moved();
+        ctl
+    }
+
+    /// The session moved a byte.
+    pub fn moved(&self) {
+        self.moved_at.store(self.looks.count(), Ordering::Relaxed);
+    }
+
+    /// How long it has moved nothing, at least.
+    pub fn still(&self) -> Duration {
+        self.looks.since(self.moved_at.load(Ordering::Relaxed))
+    }
+
     /// A new pressure level: the session's task wakes and applies it.
     pub fn set_level(&self, level: crate::pressure::Level) {
         if self.level.swap(level as u8, Ordering::AcqRel) != level as u8 {

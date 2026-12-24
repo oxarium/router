@@ -566,9 +566,8 @@ async fn setup<C: ClientIo>(
             return None;
         }
     };
-    let ctl = Arc::new(SessionCtl::default());
+    let ctl = Arc::new(SessionCtl::new(router.pressure.looks.clone()));
     ctl.client_inode.store(crate::sockopt::inode(io.tcp()), std::sync::atomic::Ordering::Relaxed);
-    ctl.moved_ms.store(crate::pressure::now_ms(), std::sync::atomic::Ordering::Relaxed);
     let session_id = router.next_session_id();
     let verdict = pool.register_session(session_id, login.clone(), stored_key, mode, ctl.clone());
     // After it is registered: a level the watcher sets meanwhile reaches it either way.

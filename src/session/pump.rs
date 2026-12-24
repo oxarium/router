@@ -372,7 +372,7 @@ impl<C: ClientIo> Pump<C> {
         let server = self.server.as_ref().map_or(0, |s| s.rbuf.len() + s.state.wbuf.len());
         self.ctl.queued.store(self.cin.len() + self.cout.len() + server, Ordering::Relaxed);
         if moved {
-            self.ctl.moved_ms.store(crate::pressure::now_ms(), Ordering::Relaxed);
+            self.ctl.moved();
         }
     }
 

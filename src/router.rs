@@ -143,6 +143,7 @@ impl Router {
                 self.pressure.woken().await;
             }
             tokio::time::sleep(TICK).await;
+            self.pressure.looks.look();
             let reading = sources.read();
             let level = hysteresis.step(wanted(reading.ratio()), std::time::Instant::now());
             if level != self.pressure.level() {
@@ -169,8 +170,7 @@ impl Router {
     /// Ends the sessions that moved nothing for a second and hold the most, until what is used
     /// would be under half (crate::pressure::pick).
     fn shed(&self, reading: &crate::pressure::Reading) -> usize {
-        use crate::pressure::{Candidate, STILL_FOR, machine_queues, now_ms, pick};
-        let now = now_ms();
+        use crate::pressure::{Candidate, STILL_FOR, machine_queues, pick};
         let mut ctls = Vec::new();
         let mut given_back = 0u64;
         for pool in self.pools.all() {
@@ -182,10 +182,7 @@ impl Router {
                 }
             }
         }
-        let still: Vec<_> = ctls
-            .into_iter()
-            .filter(|c| now.saturating_sub(c.moved_ms.load(Ordering::Relaxed)) >= STILL_FOR.as_millis() as u64)
-            .collect();
+        let still: Vec<_> = ctls.into_iter().filter(|c| c.still() >= STILL_FOR).collect();
         if still.is_empty() {
             return 0;
         }
@@ -202,8 +199,7 @@ impl Router {
                 let holds = c.queued.load(Ordering::Relaxed) as u64
                     + of(c.client_inode.load(Ordering::Relaxed))
                     + of(c.server_inode.load(Ordering::Relaxed));
-                let still_for = now.saturating_sub(c.moved_ms.load(Ordering::Relaxed));
-                Candidate { holds, still: Duration::from_millis(still_for) }
+                Candidate { holds, still: c.still() }
             })
             .collect();
         let chosen = pick(&candidates, reading, given_back);

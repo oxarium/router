@@ -20,7 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often the watcher looks while there are client connections.
@@ -64,11 +65,28 @@ impl Level {
     }
 }
 
-/// Milliseconds since the process started: the clock sessions note their progress by
-/// ([`crate::pool::SessionCtl`]).
-pub fn now_ms() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+/// The watcher's looks so far. Sessions note their progress by it ([`crate::pool::SessionCtl`]):
+/// reading a counter that changes every [`TICK`] costs less than the clock at every step, and a
+/// watcher that comes late makes a session look livelier than it is, never stiller.
+#[derive(Clone, Debug, Default)]
+pub struct Looks(Arc<AtomicU64>);
+
+impl Looks {
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// The watcher looks again.
+    pub fn look(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The time since the count was `then`, at least: looks are [`TICK`] apart or more, and the
+    /// first of them may have come right after.
+    pub fn since(&self, then: u64) -> Duration {
+        let looks = self.count().saturating_sub(then).saturating_sub(1);
+        TICK.saturating_mul(u32::try_from(looks).unwrap_or(u32::MAX))
+    }
 }
 
 /// The level of this moment.
@@ -76,6 +94,7 @@ pub fn now_ms() -> u64 {
 pub struct Pressure {
     level: AtomicU8,
     active: tokio::sync::Notify,
+    pub looks: Looks,
 }
 
 impl Pressure {
@@ -305,6 +324,22 @@ mod tests {
         assert_eq!(wanted(0.5), Level::Tight);
         assert_eq!(wanted(0.74), Level::Tight);
         assert_eq!(wanted(0.75), Level::Over);
+    }
+
+    #[test]
+    fn a_session_is_never_taken_for_stiller_than_it_is() {
+        let looks = Looks::default();
+        let noted = looks.count();
+        assert_eq!(looks.since(noted), Duration::ZERO);
+        // The next look may come right after the note.
+        looks.look();
+        assert_eq!(looks.since(noted), Duration::ZERO);
+        for _ in 0..19 {
+            looks.look();
+        }
+        assert!(looks.since(noted) < STILL_FOR);
+        looks.look();
+        assert_eq!(looks.since(noted), STILL_FOR);
     }
 
     #[test]
