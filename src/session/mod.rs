@@ -691,6 +691,7 @@ async fn setup<C: ClientIo>(
         definitions: pool.definitions.clone(),
         budget: router.stays.clone(),
         database: pool.db_ref.clone(),
+        source,
     }));
     pump.cout = out;
     if let Some(conn) = attached {
@@ -836,7 +837,7 @@ async fn run<C: ClientIo>(
             Ok(Event::NeedDefinitionBudget(bytes)) => {
                 match Box::pin(router.stays.take(
                     bytes,
-                    None,
+                    source,
                     &pool.db_ref,
                     pump.server.is_some(),
                     stay_wait(router, pump),

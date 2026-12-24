@@ -21,7 +21,7 @@ use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
 use super::tracker::{ClientState, MAX_TRACKED_BYTES, TrackError, Tracker};
-use crate::budget::{Budget, Share};
+use crate::budget::{Budget, Share, Source};
 use crate::pool::{KillReason, SessionCtl};
 use crate::prepared::{Definitions, StmtDef, statement_id};
 use crate::protocol::backend::{self, ErrorFields};
@@ -95,6 +95,9 @@ pub struct DefinitionStore {
     pub definitions: Arc<Definitions>,
     pub budget: Arc<Budget>,
     pub database: Arc<str>,
+    /// The client's address: a definition counts against the address that made it first, so
+    /// that two databases of one address cannot take what stays for everybody.
+    pub source: Option<Source>,
 }
 
 /// Frontend messages that are always small (`Describe`, `Close`, `Execute`,
@@ -515,7 +518,7 @@ impl<C: ClientIo> Pump<C> {
         let bytes = StmtDef::cost(p.query, p.param_types);
         let share = match spare.take() {
             Some(share) if share.bytes() >= bytes => share,
-            _ => match store.budget.try_take(bytes, None, &store.database, server) {
+            _ => match store.budget.try_take(bytes, store.source, &store.database, server) {
                 Some(share) => share,
                 None => return Ok(Err(bytes)),
             },

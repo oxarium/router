@@ -190,9 +190,10 @@ pub async fn statement_names_are_cut_where_postgres_cuts_them(env: Arc<Env>) -> 
 pub async fn a_full_statement_share_ends_the_one_that_asks_without_stopping_the_pool(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(1);
     env.cp.add(db.clone());
-    // What stays: 16 KiB, 4 KiB of it for one database; names take it 2 KiB at a time.
+    // What stays: 256 KiB (the least), 128 KiB of it for one database; names take it 2 KiB at a
+    // time.
     let h = env
-        .router(&[("OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES", "16384"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "3000")])
+        .router(&[("OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES", "262144"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "3000")])
         .await?;
     let connect = |last: u8| {
         let (h, db, pw) = (h.pg, db.clone(), pw["app"].clone());
@@ -205,9 +206,10 @@ pub async fn a_full_statement_share_ends_the_one_that_asks_without_stopping_the_
             Ok::<_, String>(client)
         }
     };
-    // A keeps a definition of 1.5 KiB and its names' 2 KiB: most of the database's share.
+    // A keeps a definition of about 125 KiB (its text and an eighth) and its names' 2 KiB: the
+    // database's share less what B's definition, but not B's names, needs.
     let a = connect(1).await?;
-    let long = format!("SELECT 1 /* {} */", "x".repeat(1500));
+    let long = format!("SELECT 1 /* {} */", "x".repeat(113_400));
     let _kept = a.prepare(long.as_str()).await.map_err(err("a's statement"))?;
     // B asks for names inside a transaction, holding the pool's only server connection.
     let b = connect(2).await?;
@@ -237,7 +239,9 @@ pub async fn large_inserts_of_600_clients_never_stop_the_pool(env: Arc<Env>) -> 
     const CLIENTS: usize = 600;
     const ROUNDS: usize = 3;
     const NAMES: usize = 100;
-    let (db, pw) = env.database(15);
+    let (mut db, pw) = env.database(15);
+    // A paid database's clients.
+    db.max_clients = 1000;
     env.cp.add(db.clone());
     let h = env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "134217728")]).await?;
     let (pg, password) = (h.pg, pw["app"].clone());
