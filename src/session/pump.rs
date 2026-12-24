@@ -276,7 +276,7 @@ impl<C: ClientIo> Pump<C> {
 
     /// Attaches a server connection with a fresh tracker.
     pub fn attach(&mut self, mut conn: Conn) {
-        self.tracker = Tracker::new();
+        self.tracker = Tracker::with_queue(std::mem::take(&mut conn.state.queue));
         self.s_stream_left = 0;
         if self.applied >= crate::pressure::Level::Tight && !conn.tightened {
             crate::sockopt::tighten_server(&conn.stream);
@@ -289,6 +289,14 @@ impl<C: ClientIo> Pump<C> {
     pub fn detach(&mut self) -> Option<Conn> {
         self.ctl.server_inode.store(0, Ordering::Relaxed);
         self.server.take()
+    }
+
+    /// [`Self::detach`] after [`Event::Release`]: nothing is owed, and what the tracker used goes
+    /// with the connection.
+    pub fn finish(&mut self) -> Option<Conn> {
+        let mut conn = self.detach()?;
+        conn.state.queue = self.tracker.take_queue();
+        Some(conn)
     }
 
     /// Whether the attached server's state is fully known (no response

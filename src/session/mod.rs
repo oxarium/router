@@ -790,7 +790,7 @@ async fn run<C: ClientIo>(
                 }
             }
             Ok(Event::Release) => {
-                let Some(conn) = pump.detach() else { continue };
+                let Some(conn) = pump.finish() else { continue };
                 pump.traffic = None;
                 if let Some(at) = pump.attached_at.take() {
                     pool.stats.transactions.record(now.saturating_duration_since(at));

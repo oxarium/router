@@ -124,6 +124,14 @@ impl From<ProtocolError> for TrackError {
     }
 }
 
+/// The memory of a [`Tracker`]'s queue, without anything in it: it stays with the server
+/// connection from one transaction to the next.
+#[derive(Debug, Default)]
+pub struct EmptyQueue(VecDeque<Expect>);
+
+/// A longer queue is not kept.
+const KEPT_QUEUE: usize = 32;
+
 #[derive(Debug)]
 pub struct Tracker {
     fifo: VecDeque<Expect>,
@@ -159,14 +167,27 @@ fn desync() -> TrackError {
 
 impl Tracker {
     pub fn new() -> Self {
+        Self::with_queue(EmptyQueue::default())
+    }
+
+    pub fn with_queue(queue: EmptyQueue) -> Self {
         Self {
-            fifo: VecDeque::new(),
+            fifo: queue.0,
             txn_status: b'I',
             in_extended: false,
             skip_until_sync: false,
             copy_in: false,
             copy_out: false,
             internal_error: None,
+        }
+    }
+
+    /// Its queue for the next transaction on the server connection, once nothing is owed.
+    pub fn take_queue(&mut self) -> EmptyQueue {
+        if self.fifo.is_empty() && self.fifo.capacity() <= KEPT_QUEUE {
+            EmptyQueue(std::mem::take(&mut self.fifo))
+        } else {
+            EmptyQueue::default()
         }
     }
 

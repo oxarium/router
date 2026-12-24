@@ -17,6 +17,7 @@ use crate::protocol::backend::{self, Auth, ErrorFields};
 use crate::protocol::{self, frontend, startup};
 use crate::routes::RoleCreds;
 use crate::scram;
+use crate::session::tracker::EmptyQueue;
 
 /// Largest message accepted during upstream startup.
 const MAX_STARTUP_MESSAGE: usize = 64 * 1024;
@@ -67,6 +68,8 @@ pub struct ServerState {
     pub statements: ServerStatements,
     /// Write buffer (empty whenever the connection is idle in the pool).
     pub wbuf: BytesMut,
+    /// For the tracker of the next transaction.
+    pub queue: EmptyQueue,
     /// A client changed a session setting (`SET`/`RESET` outside the
     /// tracked parameters' bookkeeping): the connection must be reset
     /// before another client uses it.
@@ -336,6 +339,7 @@ async fn startup(
                         params,
                         statements: ServerStatements::default(),
                         wbuf: BytesMut::new(),
+                        queue: EmptyQueue::default(),
                         session_dirty: false,
                     },
                     last_used: Instant::now(),
