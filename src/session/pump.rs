@@ -28,7 +28,7 @@ use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_parse, parse_target};
 use crate::protocol::{ProtocolError, read_header};
 use crate::routes::PoolMode;
-use crate::server::Conn;
+use crate::server::{Conn, READ_BUFFER};
 
 /// A client transport. TCP clients can wait for readability without a
 /// buffer; other transports (TLS) are simply read.
@@ -58,7 +58,8 @@ impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {
 }
 
 const CLIENT_READ_CHUNK: usize = 8 * 1024;
-const SERVER_READ_CHUNK: usize = 32 * 1024;
+/// The client's output starts with this much at least: a small answer in one allocation.
+const FIRST_OUTPUT: usize = 1024;
 /// Stop reading a side while this much is queued for the other. What an attached session can
 /// hold for a slow reader, per direction (the kernel's socket buffers do the rest).
 const HIGH_WATER: usize = 64 * 1024;
@@ -430,11 +431,17 @@ impl<C: ClientIo> Pump<C> {
                 && let Some(s) = self.server.as_mut()
             {
                 if s.rbuf.capacity() - s.rbuf.len() < 4096 {
-                    s.rbuf.reserve(SERVER_READ_CHUNK);
+                    // The start of a message at the end of the buffer moves to its start; only one
+                    // that fills more than half of it needs a larger buffer.
+                    let part = s.rbuf.len();
+                    s.rbuf.reserve(if part <= READ_BUFFER / 2 { READ_BUFFER - part } else { READ_BUFFER });
                 }
                 match poll_read_buf(Pin::new(&mut s.stream), cx, &mut s.rbuf) {
                     Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(Ok(Event::ServerGone)),
-                    Poll::Ready(Ok(_)) => self.progress = true,
+                    Poll::Ready(Ok(n)) => {
+                        s.received += n;
+                        self.progress = true;
+                    }
                     Poll::Pending => {}
                 }
             }
@@ -743,8 +750,9 @@ impl<C: ClientIo> Pump<C> {
                 Err(bytes) => return Ok(Some(Event::NeedDefinitionBudget(bytes))),
             };
             let Some(s) = self.server.as_mut() else { return Ok(None) };
-            let msg = self.cin.split_to(total);
-            self.tracker.on_client_with(h.tag, &msg, def, &mut self.cs, &mut s.state, &mut self.cout)?;
+            // Read where it is: taking it out of the buffer would make both share a counted one.
+            self.tracker.on_client_with(h.tag, &self.cin[..total], def, &mut self.cs, &mut s.state, &mut self.cout)?;
+            self.cin.advance(total);
             // The message's share stays until what it became is written out (or dropped): the
             // definition has its own by now.
             self.hold_timer = None;
@@ -757,6 +765,9 @@ impl<C: ClientIo> Pump<C> {
 
     fn process_server(&mut self) -> Result<Option<Event>, PumpError> {
         let Some(s) = self.server.as_mut() else { return Ok(None) };
+        if self.cout.capacity() == 0 && !s.rbuf.is_empty() {
+            self.cout.reserve(s.rbuf.len().max(FIRST_OUTPUT));
+        }
         loop {
             if self.s_stream_left > 0 {
                 let n = s.rbuf.len().min(self.s_stream_left);
@@ -806,8 +817,8 @@ impl<C: ClientIo> Pump<C> {
                 s.rbuf.reserve(total - s.rbuf.len());
                 break;
             }
-            let msg = s.rbuf.split_to(total);
-            self.tracker.on_server(h.tag, &msg, &mut self.cs, &mut s.state, &mut self.cout)?;
+            self.tracker.on_server(h.tag, &s.rbuf[..total], &mut self.cs, &mut s.state, &mut self.cout)?;
+            s.rbuf.advance(total);
             self.server_budget = None;
             self.progress = true;
         }

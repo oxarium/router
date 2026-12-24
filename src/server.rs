@@ -85,6 +85,9 @@ pub struct ServerConn {
     pub last_used: Instant,
     /// Read buffer (empty whenever the connection is idle in the pool).
     pub rbuf: BytesMut,
+    /// Bytes read into it since the connection left the pool: at most this much of it was ever
+    /// written to ([`ServerConn::shrink`]).
+    pub received: usize,
     /// Held by a session-mode client (counted against the pool's session
     /// cap until released).
     pub session: bool,
@@ -97,6 +100,9 @@ pub struct ServerConn {
     /// The socket's inode (crate::pressure).
     pub inode: u64,
 }
+
+/// What a read buffer for a server is made with.
+pub const READ_BUFFER: usize = 32 * 1024;
 
 /// A server connection as the pool, a waiter and a session hand it on, several times per
 /// transaction: a pointer moves, not the 400 bytes behind it.
@@ -116,15 +122,28 @@ impl ServerConn {
         matches!(self.stream.try_read(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
+    /// Reads more of an answer outside the data path (an error once the server closed).
+    pub async fn read_more(&mut self) -> std::io::Result<()> {
+        self.rbuf.reserve(4096);
+        match self.stream.read_buf(&mut self.rbuf).await? {
+            0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                self.received += n;
+                Ok(())
+            }
+        }
+    }
+
     /// Releases buffer memory before the connection goes idle.
     pub fn shrink(&mut self) {
-        // Small write buffers are kept for the next transaction; read
-        // buffers (reserved in 32 KiB chunks) and grown ones are freed, so
-        // idle connections hold almost no memory.
+        // Small write buffers are kept for the next transaction, and so is a read buffer of which
+        // little was written to: what was never written to takes no memory. Others are freed, so
+        // idle connections hold almost none.
         const KEEP: usize = 8 * 1024;
-        if self.rbuf.is_empty() && self.rbuf.capacity() > KEEP {
+        if self.rbuf.is_empty() && (self.received > KEEP || !self.rbuf.try_reclaim(READ_BUFFER)) {
             self.rbuf = BytesMut::new();
         }
+        self.received = 0;
         if self.state.wbuf.is_empty() && self.state.wbuf.capacity() > KEEP {
             self.state.wbuf = BytesMut::new();
         }
@@ -321,6 +340,7 @@ async fn startup(
                     },
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),
+                    received: 0,
                     session: false,
                     platform: false,
                     tightened: false,

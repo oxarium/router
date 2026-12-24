@@ -1284,6 +1284,7 @@ mod tests {
             state: Default::default(),
             last_used: std::time::Instant::now(),
             rbuf: bytes::BytesMut::new(),
+            received: 0,
             session: false,
             platform: false,
             tightened: false,

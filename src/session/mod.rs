@@ -394,12 +394,7 @@ async fn run_internal(conn: &mut ServerConn, sql: &str) -> Result<Result<(), Err
             let header = loop {
                 match proto::read_header(&conn.rbuf, 1 << 24) {
                     Ok(Some(h)) if conn.rbuf.len() >= h.total_len() => break h,
-                    Ok(_) => {
-                        conn.rbuf.reserve(4096);
-                        if conn.stream.read_buf(&mut conn.rbuf).await.map_err(|_| ())? == 0 {
-                            return Err(());
-                        }
-                    }
+                    Ok(_) => conn.read_more().await.map_err(|_| ())?,
                     Err(_) => return Err(()),
                 }
             };
@@ -1074,10 +1069,7 @@ async fn cleanup<C: ClientIo>(
                 let h = match proto::read_header(&conn.rbuf, 1 << 24) {
                     Ok(Some(h)) if conn.rbuf.len() >= h.total_len() => h,
                     Ok(_) => {
-                        conn.rbuf.reserve(4096);
-                        if conn.stream.read_buf(&mut conn.rbuf).await.ok()? == 0 {
-                            return None;
-                        }
+                        conn.read_more().await.ok()?;
                         continue;
                     }
                     Err(_) => return None,
