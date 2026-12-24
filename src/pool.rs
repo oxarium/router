@@ -629,17 +629,18 @@ impl DbPool {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     }
 
-    /// Up to `max` sessions in transaction mode that are not told to end yet are told to leave at
-    /// their first quiet moment ([`KillReason::Leaving`]); session mode goes on to the end of the
-    /// grace. Returns how many were told.
-    fn leave_some(&self, max: usize) -> usize {
+    /// Up to `max` sessions in transaction mode that are not told to end yet, and have moved
+    /// nothing for `still` at least, are told to leave at their first quiet moment
+    /// ([`KillReason::Leaving`]); session mode goes on to the end of the grace. Returns how many
+    /// were told.
+    fn leave_some(&self, max: usize, still: Duration) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
         for s in sessions.values() {
             if n == max {
                 break;
             }
-            if s.mode == PoolMode::Transaction && s.ctl.killed().is_none() {
+            if s.mode == PoolMode::Transaction && s.ctl.killed().is_none() && s.ctl.still() >= still {
                 s.ctl.kill(KillReason::Leaving);
                 n += 1;
             }
@@ -1251,15 +1252,15 @@ impl Pools {
         }
     }
 
-    /// Tells up to `max` sessions in transaction mode to leave at their first quiet moment
-    /// (shutdown, spread over the first part of the grace). Returns how many were told.
-    pub fn leave_some(&self, max: usize) -> usize {
+    /// Tells up to `max` sessions in transaction mode that have moved nothing for `still` to leave
+    /// at their first quiet moment (shutdown). Returns how many were told.
+    pub fn leave_some(&self, max: usize, still: Duration) -> usize {
         let mut told = 0;
         for pool in self.all() {
             if told == max {
                 break;
             }
-            told += pool.leave_some(max - told);
+            told += pool.leave_some(max - told, still);
         }
         told
     }

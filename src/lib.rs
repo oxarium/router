@@ -190,26 +190,36 @@ async fn identity_refresher(router: Arc<Router>) {
     }
 }
 
-/// How often, during the first half of the grace, another share of the sessions is told to leave.
+/// How often another share of the sessions is told to leave.
 const LEAVE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// A session still for this long leaves first: the common pools (pgx, HikariCP) check a connection
+/// idle for a second (half a second) before they use it again, so its client sees no error. A
+/// little more than a second, as the session's stillness is counted in the pressure watcher's looks.
+const STILL_FIRST: std::time::Duration = std::time::Duration::from_millis(1200);
+
 /// Graceful shutdown: stop accepting; every session in transaction mode leaves at its first quiet
-/// moment (no transaction open, nothing unanswered, no server connection held), told so a share at
-/// a time over the first half of the grace, so that clients that reconnect at once do not all come
-/// to the new router in the same millisecond; session mode and what still runs at the end of the
-/// grace end as before.
+/// moment (no transaction open, nothing unanswered, no server connection held), and session mode
+/// and what still runs at the end of the grace end as before. Sessions still for [`STILL_FIRST`]
+/// are told at once and at every tick; those in constant use from half of the grace on, a share at
+/// a time over a quarter of it (so that clients that reconnect do not all come to the new router in
+/// the same millisecond, and the last quarter is left for their transactions to finish).
 pub async fn shutdown(router: &Arc<Router>) {
     router.begin_shutdown();
     let start = tokio::time::Instant::now();
     let grace = router.config.shutdown_grace;
     let deadline = start + grace;
-    let spread = grace / 2;
-    // Sessions now, spread over `spread` in ticks; ones that register later (a login that was
-    // under way) are told in the ticks that follow.
-    let ticks = (spread.as_millis() / LEAVE_TICK.as_millis()).max(1) as usize;
-    let per_tick = router.all_connections().div_ceil(ticks).max(1);
+    let busy_from = start + grace / 2;
+    let ticks = ((grace / 4).as_millis() / LEAVE_TICK.as_millis()).max(1) as usize;
+    // Fixed at half of the grace; ones that register later (a login that was under way) are told
+    // in the ticks that follow.
+    let mut per_tick = None;
     while router.all_connections() > 0 && tokio::time::Instant::now() < deadline {
-        let told = router.pools.leave_some(per_tick);
+        let mut told = router.pools.leave_some(usize::MAX, STILL_FIRST);
+        if tokio::time::Instant::now() >= busy_from {
+            let n = *per_tick.get_or_insert_with(|| router.all_connections().div_ceil(ticks).max(1));
+            told += router.pools.leave_some(n, std::time::Duration::ZERO);
+        }
         if told > 0 {
             tracing::debug!(told, "sessions told to leave at their next quiet moment");
         }
