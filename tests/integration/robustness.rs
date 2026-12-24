@@ -460,3 +460,147 @@ pub async fn traffic_control(env: Arc<Env>) -> TestResult {
     h.stop().await;
     Ok(())
 }
+
+/// A router that stops cuts no transaction: a session in transaction mode leaves at its first quiet
+/// moment (an idle one within the first half of the grace; one inside a transaction once its COMMIT
+/// is answered), with the usual `57P01`; a session in session mode goes on to the end of the grace.
+pub async fn stopping_cuts_no_transaction(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(4);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", "4000")]).await?;
+    let tag = format!("leave-{}", db.db_ref);
+    let app = user("app", &db);
+    let idle = h.connect(&app, &pw["app"]).await.map_err(err("idle"))?;
+    let busy = h.connect(&app, &pw["app"]).await.map_err(err("busy"))?;
+    let session = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("session"))?;
+    let stuck = h.connect(&app, &pw["app"]).await.map_err(err("stuck"))?;
+    stuck.batch_execute("BEGIN").await.map_err(err("stuck begin"))?;
+    busy.batch_execute("BEGIN").await.map_err(err("begin"))?;
+    busy.execute("INSERT INTO router_t (tag, x) VALUES ($1, 1)", &[&tag]).await.map_err(err("insert"))?;
+
+    let router = h.router.clone();
+    let started = Instant::now();
+    let stop = tokio::spawn(async move { oxarium_router::shutdown(&router).await });
+    // The idle session goes within the spread (half of the 4 s grace).
+    while !idle.is_closed() {
+        ensure(started.elapsed() < Duration::from_millis(2500), "the idle session did not leave in the first half")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left_after = started.elapsed();
+    // The one in its transaction is still there and finishes it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ensure(!busy.is_closed(), "the session in its transaction was cut")?;
+    busy.execute("INSERT INTO router_t (tag, x) VALUES ($1, 2)", &[&tag]).await.map_err(err("insert 2"))?;
+    busy.batch_execute("COMMIT").await.map_err(err("commit"))?;
+    // Then it goes: the next statement finds it ended.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !busy.is_closed() {
+        ensure(Instant::now() < deadline, "the session did not leave after its COMMIT")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Session mode: still served before the grace ends.
+    ensure(started.elapsed() < Duration::from_millis(3500), "too slow to tell session mode apart")?;
+    session.simple_query("SELECT 1").await.map_err(err("session mode before the end of the grace"))?;
+    ensure(!stuck.is_closed(), "the session idle in its transaction was cut before the end of the grace")?;
+    stop.await.map_err(err("shutdown"))?;
+    ensure(stuck.is_closed() || stuck.simple_query("SELECT 1").await.is_err(), "a transaction outlived the grace")?;
+    ensure(session.is_closed() || session.simple_query("SELECT 1").await.is_err(), "session mode outlived the grace")?;
+    // The idle one did not wait for the end of the grace either.
+    ensure(left_after < Duration::from_millis(2500), format!("idle session left after {left_after:?}"))?;
+    Ok(())
+}
+
+/// What clients lose when a router is replaced (a new one beside the old, then the old one stops),
+/// with 60 and 600 connections running short transactions without a pause and reconnecting when
+/// their connection ends between two: transactions cut (an error inside one), connections that ended
+/// between two, and the p99 of a transaction during the replacement. Cut must be 0.
+pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult {
+    // Both sizes run, also when the first cuts some (the numbers are the point).
+    let mut failed = Vec::new();
+    for clients in [60usize, 600] {
+        let (db, pw) = env.database(20);
+        env.cp.add(db.clone());
+        let old = env.router(&[("OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", "6000")]).await?;
+        let addr = old.pg.to_string();
+        let tag = format!("replace-{}", db.db_ref);
+        let config = old.config(&user("app", &db), &pw["app"]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tasks = Vec::new();
+        for _ in 0..clients {
+            let (config, stop, tag) = (config.clone(), stop.clone(), tag.clone());
+            tasks.push(tokio::spawn(async move {
+                // (done, cut, ended between, latencies of the transactions in µs)
+                let (mut done, mut cut, mut between, mut took) = (0u64, 0u64, 0u64, Vec::new());
+                let mut client = None;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if client.as_ref().is_none_or(tokio_postgres::Client::is_closed) {
+                        match connect_config(&config).await {
+                            Ok(c) => client = Some(c),
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(c) = client.as_ref() else { continue };
+                    let started = Instant::now();
+                    // An error at BEGIN: the connection had ended before the transaction began.
+                    if c.batch_execute("BEGIN").await.is_err() {
+                        between += 1;
+                        client = None;
+                        continue;
+                    }
+                    // An error after it: the transaction was open, and is cut.
+                    let insert = format!("INSERT INTO router_t (tag, x) VALUES ('{tag}', 1)");
+                    match async {
+                        c.batch_execute(&insert).await?;
+                        c.batch_execute("COMMIT").await
+                    }
+                    .await
+                    {
+                        Ok(()) => {
+                            done += 1;
+                            took.push(started.elapsed().as_micros() as u64);
+                        }
+                        Err(_) => {
+                            cut += 1;
+                            client = None;
+                        }
+                    }
+                }
+                (done, cut, between, took)
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The new router beside the old one (SO_REUSEPORT), then the old one stops.
+        let new = env.router(&[("OXARIUM_ROUTER_PG_LISTEN", addr.as_str())]).await?;
+        let replaced_at = Instant::now();
+        oxarium_router::shutdown(&old.router).await;
+        let replaced_in = replaced_at.elapsed();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (mut done, mut cut, mut between, mut took) = (0, 0, 0, Vec::new());
+        for task in tasks {
+            let (d, c, b, t) = task.await.map_err(err("client"))?;
+            done += d;
+            cut += c;
+            between += b;
+            took.extend(t);
+        }
+        took.sort_unstable();
+        let p = |q: f64| took.get(((took.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0);
+        eprintln!(
+            "replacement, {clients} clients: {done} transactions, {cut} cut, {between} connections ended between two, \
+             p50 {} µs, p99 {} µs, max {} µs, old router gone after {replacing:?}",
+            p(0.5),
+            p(0.99),
+            p(1.0),
+            replacing = replaced_in
+        );
+        new.stop().await;
+        if cut > 0 || done == 0 {
+            failed.push(format!("{clients} clients: {cut} transactions cut by the replacement ({done} done)"));
+        }
+    }
+    ensure(failed.is_empty(), failed.join("; "))
+}

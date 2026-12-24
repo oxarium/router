@@ -56,6 +56,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         pooling::idle_server_connections_close,
         robustness::disconnect_mid_transaction_rolls_back,
         robustness::goodbye_leaves_nothing_with_the_client,
+        robustness::stopping_cuts_no_transaction,
+        robustness::replacing_a_router_cuts_no_transaction,
         robustness::disconnect_mid_query_discards,
         robustness::slow_auth_timeout,
         robustness::oversize_startup,
