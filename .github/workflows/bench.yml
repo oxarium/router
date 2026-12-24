@@ -1,27 +1,19 @@
-# This router, Supavisor and PgBouncer on one machine: the same Postgres, the same number of server
-# connections, transaction mode, pgbench. Everything shares the runner's CPUs, as on one server.
-# Push to bench/supavisor. Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
 name: bench
 
 on:
   push:
-    branches: ["bench/supavisor"]
-  workflow_dispatch: {}
+    branches: ["bench/**"]
 
 permissions:
   contents: read
 
 env:
   RUST_VERSION: "1.100.1"
-  CARGO_TERM_COLOR: never
-  DOCKER_BUILD_RECORD_UPLOAD: "false"
-  # supabase/supavisor:2.10.6
-  SUPAVISOR: supabase/supavisor@sha256:add87f574aa2d4b6de482c39b78c335496b6d6966ee1d678724dfa5856b1ad96
 
 jobs:
-  bench:
+  tools:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -32,17 +24,6 @@ jobs:
           platforms: linux/amd64
           outputs: type=local,dest=out/router
           cache-from: type=gha,scope=oxarium-router
-      - name: The newest PgBouncer (PostgreSQL's own apt repository)
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q postgresql-common >/dev/null
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
-          sudo apt-get install -y -q pgbouncer >/dev/null
-          sudo systemctl stop pgbouncer || true
-          /usr/sbin/pgbouncer --version
-      - name: Supavisor's image
-        run: docker pull -q "$SUPAVISOR" && docker image inspect -f '{{.Size}}' "$SUPAVISOR"
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -50,56 +31,14 @@ jobs:
           key: attack
       - name: devstack
         run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
-      - name: The poolers in turns, three rounds
+      - name: Together
         run: |
-          set -euo pipefail
-          ulimit -n 65536
-          export UID_GID="$(id -u):$(id -g)"
-          { nproc; grep -m 1 'model name' /proc/cpuinfo; free -m | sed -n 2p; /usr/sbin/pgbouncer --version | head -n 1; } | tee machine.txt
-          for round in 1 2 3; do
-            echo "## round $round" | tee -a bench.txt
-            # The last round's closed connections are gone: each begins the same.
-            [ "$round" = 1 ] || sleep 65
-            target/release/devstack pgbench --router-bin out/router/oxarium-router --out "bench/out/$round" \
-              --turn "$round" --seconds 10 --clients 10,60,600 --pool-size 15 --direct 1 --idle 5000 \
-              --pgbouncer /usr/sbin/pgbouncer --supavisor "$SUPAVISOR" \
-              --scripts select,tpcb | tee -a bench.txt
-          done
-      - name: Medians
-        if: success() || failure()
-        run: |
-          set +e -o pipefail
-          python3 - <<'PY' | tee medians.txt
-          import collections, statistics
-          runs, idle = collections.defaultdict(list), collections.defaultdict(list)
-          for line in open("bench.txt"):
-              f = line.split()
-              if len(f) == 13 and f[0] == "bench":
-                  runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
-              elif len(f) == 6 and f[0] == "idle":
-                  idle[f[1], int(f[2])].append([float(x) for x in f[3:]])
-          order = {"direct": 0, "router": 1, "supavisor": 2, "pgbouncer": 3}
-          print(f"{'target':<10} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7}  runs")
-          for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), order.get(k[0], 9))):
-              cols = list(zip(*runs[key]))
-              m = [statistics.median(c) for c in cols]
-              print(f"{key[0]:<10} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f}  {len(cols[0])}")
-          print()
-          print(f"{'target':<10} {'idle clients':>12} {'MiB before':>10} {'MiB with':>10} {'KiB each':>9} {'s to open':>9}")
-          for (name, n), v in sorted(idle.items(), key=lambda k: order.get(k[0][0], 9)):
-              b, a, s = (statistics.median(c) for c in zip(*v))
-              print(f"{name:<10} {n:>12} {b/1024:>10.1f} {a/1024:>10.1f} {(a-b)/n:>9.1f} {s:>9.1f}")
-          PY
-          status=$?
-          { echo '```'; cat machine.txt medians.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit $status
+          mkdir tools
+          cp out/router/oxarium-router target/release/devstack tools/
+          strip tools/devstack
+          (cd tools && sha256sum * | tee SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: success() || failure()
         with:
-          name: poolers
-          path: |
-            machine.txt
-            medians.txt
-            bench.txt
-            bench/out/*/pgbouncer/pgbouncer.log
-          retention-days: 30
+          name: tools
+          path: tools
+          retention-days: 7
