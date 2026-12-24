@@ -462,7 +462,7 @@ const TRAFFIC: u8 = 2;
 
 fn flags(route: &DbRoute) -> u8 {
     let servable = servable(route.status) && route.upstream.is_some();
-    u8::from(servable) * SERVABLE | u8::from(route.traffic.is_some()) * TRAFFIC
+    (u8::from(servable) * SERVABLE) | (u8::from(route.traffic.is_some()) * TRAFFIC)
 }
 
 impl DbPool {
