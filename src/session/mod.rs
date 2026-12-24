@@ -10,7 +10,8 @@
 //!    connections in transaction mode.
 //! 4. **Cleanup**: a server connection goes back to the pool only in a
 //!    known-clean state (rolled back, `DISCARD ALL` in session mode);
-//!    otherwise its query is cancelled and it is closed.
+//!    otherwise its query is cancelled and it is closed. The client's own
+//!    connection ends as [`crate::farewell`] says.
 
 pub mod pump;
 pub mod tracker;
@@ -496,10 +497,15 @@ pub async fn serve<C: ClientIo>(router: Arc<Router>, io: C, peer: SocketAddr, en
         return;
     };
     let reason = run(&router, &s.pool, &s.role, &mut s.pump, &s.cancel.key, &s.ctl, s.source).await;
+    // Done, with nothing under way to the client nor to come for it.
+    let settled = reason == Ended::Client && s.pump.cout.is_empty() && !s.pump.tracker.owes_responses();
     Box::pin(cleanup(&router, &s.pool, &mut s.pump, &s.cancel.key, reason)).await;
     s.pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut s.pump.written), Ordering::Relaxed);
     let label = s.login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
     tracing::debug!(db_ref = %s.pool.db_ref, login = label, ?reason, "client disconnected");
+    if settled && let (Some(stream), pool) = s.into_socket() {
+        Box::pin(async move { pool.farewells.end(stream).await }).await;
+    }
 }
 
 /// What a connected client keeps for the data path. Dropping it unregisters
@@ -515,6 +521,13 @@ struct Session<C> {
     pool: Arc<DbPool>,
     /// The client's address as the budget counts it (`None`: the control plane's console).
     source: Option<Source>,
+}
+
+impl<C: ClientIo> Session<C> {
+    /// The client's socket and its database; everything else of the session is given back.
+    fn into_socket(self) -> (Option<tokio::net::TcpStream>, Arc<DbPool>) {
+        (self.pump.client.into_tcp(), self.pool)
+    }
 }
 
 async fn setup<C: ClientIo>(

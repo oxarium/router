@@ -10,6 +10,7 @@ use crate::harness::{
     Env, TestResult, backend_pid, connect_config, connect_with_task, ensure, err, error_code, read_messages, sqlstate,
     user,
 };
+use oxarium_router_testkit::pgraw;
 use oxarium_router_testkit::routes::{Keys, LoginSpec, new_password};
 
 pub async fn disconnect_mid_transaction_rolls_back(env: Arc<Env>) -> TestResult {
@@ -51,6 +52,53 @@ pub async fn disconnect_mid_transaction_rolls_back(env: Arc<Env>) -> TestResult 
             ensure(pid_b == pid, format!("{login}: the clean server connection was not reused"))?;
         }
     }
+    h.stop().await;
+    Ok(())
+}
+
+/// A client that says goodbye and closes keeps nothing of the connection in its kernel (a sandbox pays
+/// 20 KiB for each that stays); one that waits for the router to close is not kept waiting, and sees an
+/// ordinary end.
+pub async fn goodbye_leaves_nothing_with_the_client(env: Arc<Env>) -> TestResult {
+    let (db, _) = env.database(1);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let login = user("app", &db);
+    let keys = db.logins.iter().find(|l| l.user == "app").map(|l| l.keys.clone()).ok_or("app login")?;
+    let session = async || -> Result<TcpStream, String> {
+        let mut s = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+        pgraw::login(&mut s, &login, &keys).await?;
+        s.write_all(&pgraw::message(b'Q', b"SELECT 1\0")).await.map_err(err("query"))?;
+        ensure(pgraw::until_ready(&mut s, Duration::from_secs(5)).await?.is_none(), "the query failed")?;
+        s.write_all(&pgraw::message(b'X', &[])).await.map_err(err("goodbye"))?;
+        Ok(s)
+    };
+    let mut ports = Vec::new();
+    for _ in 0..30 {
+        ports.push(format!(":{:04X}", session().await?.local_addr().map_err(err("port"))?.port()));
+    }
+    let left = || {
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+        let locals = table.lines().skip(1).filter_map(|l| l.split_whitespace().nth(1));
+        locals.filter(|a| ports.iter().any(|p| a.ends_with(p.as_str()))).count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while left() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The two ends may still cross on a busy machine: then that one stays.
+    ensure(left() <= 3, format!("{} of 30 closed connections are still in the client's kernel", left()))?;
+
+    let mut waited = Duration::ZERO;
+    for _ in 0..30 {
+        let mut s = session().await?;
+        let said = Instant::now();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.map_err(err("the router's close"))?;
+        ensure(rest.is_empty(), "something came after the goodbye")?;
+        waited += said.elapsed();
+    }
+    ensure(waited < Duration::from_millis(300), format!("30 clients waited {waited:?} for the router's close"))?;
     h.stop().await;
     Ok(())
 }

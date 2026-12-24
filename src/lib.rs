@@ -11,6 +11,7 @@ pub mod budget;
 pub mod cancel;
 pub mod config;
 pub mod cpclient;
+pub mod farewell;
 pub mod https;
 pub mod identity;
 pub mod listener;

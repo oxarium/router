@@ -39,6 +39,9 @@ pub trait ClientIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     /// The TCP socket underneath (socket options under pressure).
     fn tcp(&self) -> &TcpStream;
+
+    /// The TCP socket itself, where nothing lies between it and the client ([`crate::farewell`]).
+    fn into_tcp(self) -> Option<TcpStream>;
 }
 
 impl ClientIo for TcpStream {
@@ -49,11 +52,19 @@ impl ClientIo for TcpStream {
     fn tcp(&self) -> &TcpStream {
         self
     }
+
+    fn into_tcp(self) -> Option<TcpStream> {
+        Some(self)
+    }
 }
 
 impl ClientIo for tokio_rustls::server::TlsStream<TcpStream> {
     fn tcp(&self) -> &TcpStream {
         self.get_ref().0
+    }
+
+    fn into_tcp(self) -> Option<TcpStream> {
+        None
     }
 }
 

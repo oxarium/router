@@ -442,6 +442,8 @@ pub struct DbPool {
     pub stats: DbStats,
     /// Its statement definitions, one copy each (transaction mode).
     pub definitions: Arc<crate::prepared::Definitions>,
+    /// How its clients' connections end.
+    pub farewells: crate::farewell::Farewells,
 }
 
 impl std::fmt::Debug for DbPool {
@@ -487,6 +489,7 @@ impl DbPool {
             session_freed: Notify::new(),
             stats: DbStats::default(),
             definitions: Arc::default(),
+            farewells: crate::farewell::Farewells::default(),
         }
     }
 
