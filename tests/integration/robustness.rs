@@ -460,3 +460,48 @@ pub async fn traffic_control(env: Arc<Env>) -> TestResult {
     h.stop().await;
     Ok(())
 }
+
+/// A router that stops cuts no transaction: a session in transaction mode leaves at its first quiet
+/// moment (an idle one within the first half of the grace; one inside a transaction once its COMMIT
+/// is answered), with the usual `57P01`; a session in session mode goes on to the end of the grace.
+pub async fn stopping_cuts_no_transaction(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(4);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", "4000")]).await?;
+    let tag = format!("leave-{}", db.db_ref);
+    let app = user("app", &db);
+    let idle = h.connect(&app, &pw["app"]).await.map_err(err("idle"))?;
+    let busy = h.connect(&app, &pw["app"]).await.map_err(err("busy"))?;
+    let session = h.connect(&user("migration", &db), &pw["migration"]).await.map_err(err("session"))?;
+    busy.batch_execute("BEGIN").await.map_err(err("begin"))?;
+    busy.execute("INSERT INTO router_t (tag, x) VALUES ($1, 1)", &[&tag]).await.map_err(err("insert"))?;
+
+    let router = h.router.clone();
+    let started = Instant::now();
+    let stop = tokio::spawn(async move { oxarium_router::shutdown(&router).await });
+    // The idle session goes within the spread (half of the 4 s grace).
+    while !idle.is_closed() {
+        ensure(started.elapsed() < Duration::from_millis(2500), "the idle session did not leave in the first half")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left_after = started.elapsed();
+    // The one in its transaction is still there and finishes it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ensure(!busy.is_closed(), "the session in its transaction was cut")?;
+    busy.execute("INSERT INTO router_t (tag, x) VALUES ($1, 2)", &[&tag]).await.map_err(err("insert 2"))?;
+    busy.batch_execute("COMMIT").await.map_err(err("commit"))?;
+    // Then it goes: the next statement finds it ended.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !busy.is_closed() {
+        ensure(Instant::now() < deadline, "the session did not leave after its COMMIT")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Session mode: still served before the grace ends.
+    ensure(started.elapsed() < Duration::from_millis(3500), "too slow to tell session mode apart")?;
+    session.simple_query("SELECT 1").await.map_err(err("session mode before the end of the grace"))?;
+    stop.await.map_err(err("shutdown"))?;
+    ensure(session.is_closed() || session.simple_query("SELECT 1").await.is_err(), "session mode outlived the grace")?;
+    // The idle one did not wait for the end of the grace either.
+    ensure(left_after < Duration::from_millis(2500), format!("idle session left after {left_after:?}"))?;
+    Ok(())
+}

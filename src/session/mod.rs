@@ -782,8 +782,10 @@ async fn unless_killed(
             return std::task::Poll::Ready(got);
         }
         match ctl.poll_killed(cx) {
+            // A session that waits for a connection has a message to answer: it is not quiet, and
+            // one told to leave goes after its transaction.
+            Some(KillReason::Leaving) | None => std::task::Poll::Pending,
             Some(reason) => std::task::Poll::Ready(Err(AcquireError::Killed(reason))),
-            None => std::task::Poll::Pending,
         }
     })
     .await

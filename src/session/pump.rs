@@ -387,21 +387,44 @@ impl<C: ClientIo> Pump<C> {
         }
     }
 
+    /// Nothing of this session is in flight: no server connection, nothing of the client's
+    /// unanswered or half read, nothing waiting to be written ([`KillReason::Leaving`]).
+    fn quiet(&self) -> bool {
+        self.server.is_none()
+            && self.cin.is_empty()
+            && self.cout.is_empty()
+            && !self.client_flush_pending
+            && self.c_stream_left == 0
+            && self.budget.is_none()
+    }
+
+    /// Whether `reason` ends the session now: a session told to leave goes when it is quiet.
+    fn ends(&self, reason: KillReason) -> bool {
+        reason != KillReason::Leaving || self.quiet()
+    }
+
     pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, PumpError>> {
         // One registration per poll: whatever ends the session after it wakes the task again.
-        if let Some(reason) = self.ctl.poll_killed(cx) {
+        let killed = self.ctl.poll_killed(cx);
+        if let Some(reason) = killed
+            && self.ends(reason)
+        {
             return Poll::Ready(Ok(Event::Killed(reason)));
         }
         self.apply_level();
         let mut moved = false;
-        let result = self.poll_inner(cx, &mut moved);
+        let result = self.poll_inner(cx, &mut moved, killed.is_some());
         self.note(moved);
         result
     }
 
-    fn poll_inner(&mut self, cx: &mut Context<'_>, moved: &mut bool) -> Poll<Result<Event, PumpError>> {
+    /// `told`: the session was told to end when this poll began (only then is a quiet moment
+    /// looked for when nothing moves).
+    fn poll_inner(&mut self, cx: &mut Context<'_>, moved: &mut bool, told: bool) -> Poll<Result<Event, PumpError>> {
         loop {
-            if let Some(reason) = self.ctl.killed() {
+            if let Some(reason) = self.ctl.killed()
+                && self.ends(reason)
+            {
                 return Poll::Ready(Ok(Event::Killed(reason)));
             }
             if let Some(timer) = self.hold_timer.as_mut()
@@ -513,6 +536,11 @@ impl<C: ClientIo> Pump<C> {
             }
 
             if !self.progress {
+                // Told to leave, and this pass made the session quiet without moving more (the
+                // last flush): it goes now, not at the client's next message.
+                if told && self.quiet() {
+                    return Poll::Ready(Ok(Event::Killed(KillReason::Leaving)));
+                }
                 self.shrink_idle();
                 return Poll::Pending;
             }

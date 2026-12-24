@@ -106,6 +106,10 @@ pub enum KillReason {
     /// The machine or the router is short of memory and the session held much without moving
     /// (crate::pressure).
     Pressure = 7,
+    /// The router stops: the session leaves at its first quiet moment (no transaction, nothing of
+    /// the client's unanswered or half read, no server connection held), with the same last word
+    /// as [`Self::Shutdown`]. Any other reason replaces it.
+    Leaving = 8,
 }
 
 impl KillReason {
@@ -118,6 +122,7 @@ impl KillReason {
             5 => Some(Self::Shutdown),
             6 => Some(Self::PasswordRotated),
             7 => Some(Self::Pressure),
+            8 => Some(Self::Leaving),
             _ => None,
         }
     }
@@ -129,7 +134,7 @@ impl KillReason {
             Self::LoginRemoved => ("57P01", "terminating connection because the login was revoked"),
             Self::DatabaseRemoved => ("57P01", "terminating connection because the database was removed"),
             Self::UpstreamChanged => ("57P01", "terminating connection because the database moved; reconnect"),
-            Self::Shutdown => ("57P01", "terminating connection because the router is shutting down"),
+            Self::Shutdown | Self::Leaving => ("57P01", "terminating connection because the router is shutting down"),
             Self::PasswordRotated => ("57P01", "terminating connection because its password was rotated"),
             Self::Pressure => ("53200", "terminating connection because the server is short of memory"),
         }
@@ -186,9 +191,21 @@ impl SessionCtl {
         crate::pressure::Level::from_u8(self.level.load(Ordering::Acquire))
     }
 
+    /// The first reason stays, except [`KillReason::Leaving`], which any other replaces.
     pub fn kill(&self, reason: KillReason) {
-        if self.kill.compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            self.waker.wake();
+        let leaving = KillReason::Leaving as u8;
+        let mut current = self.kill.load(Ordering::Acquire);
+        loop {
+            if (current != 0 && current != leaving) || current == reason as u8 {
+                return;
+            }
+            match self.kill.compare_exchange_weak(current, reason as u8, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.waker.wake();
+                    return;
+                }
+                Err(now) => current = now,
+            }
         }
     }
 
@@ -606,6 +623,24 @@ impl DbPool {
 
     pub fn unregister_session(&self, id: u64) {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+    }
+
+    /// Up to `max` sessions in transaction mode that are not told to end yet are told to leave at
+    /// their first quiet moment ([`KillReason::Leaving`]); session mode goes on to the end of the
+    /// grace. Returns how many were told.
+    fn leave_some(&self, max: usize) -> usize {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = 0;
+        for s in sessions.values() {
+            if n == max {
+                break;
+            }
+            if s.mode == PoolMode::Transaction && s.ctl.killed().is_none() {
+                s.ctl.kill(KillReason::Leaving);
+                n += 1;
+            }
+        }
+        n
     }
 
     fn kill_sessions(&self, mut pick: impl FnMut(&SessionEntry) -> Option<KillReason>) -> usize {
@@ -1212,6 +1247,19 @@ impl Pools {
         }
     }
 
+    /// Tells up to `max` sessions in transaction mode to leave at their first quiet moment
+    /// (shutdown, spread over the first part of the grace). Returns how many were told.
+    pub fn leave_some(&self, max: usize) -> usize {
+        let mut told = 0;
+        for pool in self.all() {
+            if told == max {
+                break;
+            }
+            told += pool.leave_some(max - told);
+        }
+        told
+    }
+
     /// Ends every session (shutdown).
     pub fn kill_all(&self, reason: KillReason) {
         for pool in self.all() {
@@ -1239,8 +1287,22 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{AcquireError, DbPool, OutsideShare, session_cap};
+    use super::{AcquireError, DbPool, KillReason, OutsideShare, SessionCtl, session_cap};
     use crate::routes::{DbRoute, DbStatus};
+
+    #[test]
+    fn leaving_gives_way_to_any_other_reason() {
+        let ctl = SessionCtl::default();
+        ctl.kill(KillReason::Leaving);
+        assert_eq!(ctl.killed(), Some(KillReason::Leaving));
+        ctl.kill(KillReason::Leaving);
+        ctl.kill(KillReason::Shutdown);
+        assert_eq!(ctl.killed(), Some(KillReason::Shutdown), "the end of the grace replaces it");
+        ctl.kill(KillReason::Leaving);
+        ctl.kill(KillReason::Pressure);
+        assert_eq!(ctl.killed(), Some(KillReason::Shutdown), "a real reason stays");
+        assert_eq!(KillReason::Leaving.error(), KillReason::Shutdown.error(), "the same last word");
+    }
 
     fn pool(size: usize) -> Arc<DbPool> {
         Arc::new(DbPool::new(Arc::new(DbRoute {
