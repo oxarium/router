@@ -1,0 +1,51 @@
+# Measurement only (not run on main): what common drivers' pools do with a connection the server
+# ends while it is idle (bench/drivers/README.md).
+name: drivers
+
+on:
+  push:
+    branches: ["drivers/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drivers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: drivers
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      DSN: postgresql://postgres:drivers@127.0.0.1:5432/postgres
+      JDBC_URL: jdbc:postgresql://127.0.0.1:5432/postgres
+      PGUSER: postgres
+      PGPASSWORD: drivers
+    defaults:
+      run:
+        working-directory: bench/drivers
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: node-postgres
+        run: npm install --no-save --no-audit --no-fund pg@8.13.1 && node node.mjs
+      - name: asyncpg and psycopg
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q asyncpg==0.30.0 'psycopg[binary]==3.2.3' psycopg-pool==3.2.4
+          /tmp/venv/bin/python asyncpg_test.py
+          /tmp/venv/bin/python psycopg_test.py
+      - name: pgx
+        run: go mod tidy && go run .
+      - name: pgjdbc and HikariCP
+        run: |
+          m=https://repo1.maven.org/maven2
+          curl -fsSLo pgjdbc.jar $m/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          curl -fsSLo hikari.jar $m/com/zaxxer/HikariCP/6.2.1/HikariCP-6.2.1.jar
+          curl -fsSLo slf4j.jar $m/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar
+          java -cp pgjdbc.jar:hikari.jar:slf4j.jar Drivers.java
