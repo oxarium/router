@@ -175,6 +175,8 @@ pub struct ClientStatements {
     /// What the names take, counted in the router's budget for what stays (crate::budget); the
     /// definitions are the database's.
     bytes: usize,
+    /// The longest [`StmtDef::parse_len`] of those it has or had.
+    longest: usize,
 }
 
 /// What a name takes: the name and its map entry with the `Arc` at the map's lowest load.
@@ -188,8 +190,14 @@ impl ClientStatements {
         self.bytes
     }
 
+    /// No `Parse` of one of its statements is longer.
+    pub fn longest(&self) -> usize {
+        self.longest
+    }
+
     fn put(&mut self, name: &[u8], def: Arc<StmtDef>) -> Option<Arc<StmtDef>> {
         self.bytes += cost(name, &def);
+        self.longest = self.longest.max(def.parse_len());
         let previous = self.map.insert(name.into(), def);
         if let Some(p) = &previous {
             self.bytes -= cost(name, p);
@@ -237,6 +245,7 @@ impl ClientStatements {
     pub fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
+        self.longest = 0;
     }
 }
 
@@ -259,6 +268,14 @@ impl ServerStatements {
     pub fn touch(&mut self, id: StmtId) {
         self.clock += 1;
         self.map.insert(id, self.clock);
+    }
+
+    /// Marks `id` as used if it is present, and says whether it is.
+    pub fn touch_present(&mut self, id: &StmtId) -> bool {
+        let Some(used) = self.map.get_mut(id) else { return false };
+        self.clock += 1;
+        *used = self.clock;
+        true
     }
 
     pub fn remove(&mut self, id: &StmtId) {

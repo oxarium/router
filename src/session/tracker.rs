@@ -192,9 +192,9 @@ impl Tracker {
     }
 
     /// The bytes of the `Parse` that a `Bind` or `Describe` (`body`) would inject first because
-    /// its statement is not on the server connection yet; 0 when nothing would be.
-    pub fn injection(&self, tag: u8, body: &[u8], cs: &ClientState, srv: &ServerState) -> usize {
-        if self.skip_until_sync || !cs.rewrite {
+    /// its statement is not on the server connection yet, if they can be more than `above`; else 0.
+    pub fn injection(&self, above: usize, tag: u8, body: &[u8], cs: &ClientState, srv: &ServerState) -> usize {
+        if cs.statements.longest() <= above || self.skip_until_sync || !cs.rewrite {
             return 0;
         }
         let name = match tag {
@@ -245,8 +245,7 @@ impl Tracker {
 
     /// Makes sure `def` exists on the server, injecting a `Parse` if not.
     fn ensure_prepared(&mut self, def: &StmtDef, srv: &mut ServerState, cap: usize) {
-        if srv.statements.contains(&def.id) {
-            srv.statements.touch(def.id);
+        if srv.statements.touch_present(&def.id) {
             return;
         }
         self.maybe_evict(srv, cap);
@@ -303,13 +302,13 @@ impl Tracker {
                 let head = parse_bind_head(body)?;
                 self.in_extended = true;
                 let def = if cs.rewrite && !head.statement.is_empty() {
-                    cs.statements.get(statement_name(head.statement)).cloned()
+                    cs.statements.get(statement_name(head.statement))
                 } else {
                     None
                 };
                 match def {
                     Some(def) => {
-                        self.ensure_prepared(&def, srv, cs.max_server_statements);
+                        self.ensure_prepared(def, srv, cs.max_server_statements);
                         let name = def.server_name();
                         put_message(&mut srv.wbuf, frontend::BIND, |b| {
                             put_cstr(b, head.portal);
@@ -327,13 +326,13 @@ impl Tracker {
                 let t = parse_target(body)?;
                 self.in_extended = true;
                 let def = if cs.rewrite && t.kind == b'S' && !t.name.is_empty() {
-                    cs.statements.get(statement_name(t.name)).cloned()
+                    cs.statements.get(statement_name(t.name))
                 } else {
                     None
                 };
                 match def {
                     Some(def) => {
-                        self.ensure_prepared(&def, srv, cs.max_server_statements);
+                        self.ensure_prepared(def, srv, cs.max_server_statements);
                         put_target(&mut srv.wbuf, frontend::DESCRIBE, b'S', &def.server_name());
                     }
                     None => srv.wbuf.extend_from_slice(msg),
@@ -387,14 +386,14 @@ impl Tracker {
         let head = parse_bind_head(names)?;
         self.in_extended = true;
         let def = if cs.rewrite && !head.statement.is_empty() {
-            cs.statements.get(statement_name(head.statement)).cloned()
+            cs.statements.get(statement_name(head.statement))
         } else {
             None
         };
         let rest = body_len - head.rest_at;
         match def {
             Some(def) => {
-                self.ensure_prepared(&def, srv, cs.max_server_statements);
+                self.ensure_prepared(def, srv, cs.max_server_statements);
                 let name = def.server_name();
                 put_bind_head(&mut srv.wbuf, head.portal, &name, rest);
             }
@@ -449,8 +448,7 @@ impl Tracker {
         let def = def.unwrap_or_else(|| Arc::new(StmtDef::new(p.query, p.param_types, cs.search_path())));
         let previous = cs.statements.insert(name, def.clone());
         let client_undo = Some(ClientUndo { name: name.into(), previous });
-        if srv.statements.contains(&def.id) {
-            srv.statements.touch(def.id);
+        if srv.statements.touch_present(&def.id) {
             self.push_synthetic(backend::PARSE_COMPLETE, client_undo, out);
         } else {
             self.maybe_evict(srv, cs.max_server_statements);

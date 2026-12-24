@@ -31,41 +31,57 @@ pub fn ignored_startup(name: &str) -> bool {
     name.eq_ignore_ascii_case("extra_float_digits")
 }
 
-/// A small name → value map (Postgres reports ~16 parameters).
+/// A small name → value map (Postgres reports ~16 parameters). The tracked ones have a place each:
+/// they are compared at every transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParamMap(Vec<(Box<str>, Box<str>)>);
+pub struct ParamMap {
+    /// In the order of [`TRACKED`].
+    tracked: Box<[Option<Box<str>>; TRACKED.len()]>,
+    others: Vec<(Box<str>, Box<str>)>,
+}
+
+/// The place of a tracked parameter, by its canonical name.
+fn place(name: &str) -> Option<usize> {
+    TRACKED.iter().position(|t| *t == name)
+}
 
 impl ParamMap {
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.iter().find(|(k, _)| &**k == name).map(|(_, v)| &**v)
+        match place(name) {
+            Some(i) => self.tracked[i].as_deref(),
+            None => self.others.iter().find(|(k, _)| &**k == name).map(|(_, v)| &**v),
+        }
     }
 
     pub fn set(&mut self, name: &str, value: &str) {
-        match self.0.iter_mut().find(|(k, _)| &**k == name) {
-            Some((_, v)) => {
-                if &**v != value {
-                    *v = value.into();
-                }
-            }
-            None => self.0.push((name.into(), value.into())),
+        if self.get(name) == Some(value) {
+            return;
+        }
+        match place(name) {
+            Some(i) => self.tracked[i] = Some(value.into()),
+            None => match self.others.iter_mut().find(|(k, _)| &**k == name) {
+                Some((_, v)) => *v = value.into(),
+                None => self.others.push((name.into(), value.into())),
+            },
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(k, v)| (&**k, &**v))
+        let tracked = TRACKED.iter().zip(self.tracked.iter()).filter_map(|(k, v)| Some((*k, v.as_deref()?)));
+        tracked.chain(self.others.iter().map(|(k, v)| (&**k, &**v)))
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.iter().count()
     }
 
     /// What the names and values take.
     pub fn bytes(&self) -> usize {
-        self.0.iter().map(|(k, v)| k.len() + v.len()).sum()
+        self.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 }
 
@@ -98,9 +114,9 @@ pub fn quote_literal(value: &str) -> Option<String> {
 /// (`server`) match the client's (`wanted`). `None` when nothing differs.
 pub fn sync_statement(wanted: &ParamMap, server: &ParamMap) -> Option<String> {
     let mut calls = Vec::new();
-    for name in TRACKED {
-        let Some(want) = wanted.get(name) else { continue };
-        if server.get(name) == Some(want) {
+    for (i, name) in TRACKED.iter().enumerate() {
+        let Some(want) = &wanted.tracked[i] else { continue };
+        if server.tracked[i].as_ref() == Some(want) {
             continue;
         }
         if let Some(lit) = quote_literal(want) {

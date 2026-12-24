@@ -702,7 +702,8 @@ impl<C: ClientIo> Pump<C> {
                         }
                         return Ok(None);
                     };
-                    let inject = self.tracker.injection(h.tag, &self.cin[5..5 + names], &self.cs, &s.state);
+                    let inject =
+                        self.tracker.injection(STREAM_THRESHOLD, h.tag, &self.cin[5..5 + names], &self.cs, &s.state);
                     if inject > STREAM_THRESHOLD && self.write_budget.is_none() {
                         return Ok(Some(Event::NeedWriteBudget(inject)));
                     }
@@ -733,7 +734,7 @@ impl<C: ClientIo> Pump<C> {
                 self.cin.reserve(total - self.cin.len());
                 return Ok(None);
             }
-            let inject = self.tracker.injection(h.tag, &self.cin[5..total], &self.cs, &s.state);
+            let inject = self.tracker.injection(STREAM_THRESHOLD, h.tag, &self.cin[5..total], &self.cs, &s.state);
             if inject > STREAM_THRESHOLD && self.write_budget.is_none() {
                 return Ok(Some(Event::NeedWriteBudget(inject)));
             }
