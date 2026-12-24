@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb,insert16,insert60] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb,insert16,insert60] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--router 1] [--scale 10] [--pg-in-memory 0] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -130,7 +130,11 @@ impl Stack {
     async fn start(args: &Args, pg_args: &[&str]) -> Self {
         let router_bin = args.string("router-bin").expect("--router-bin PATH");
         eprintln!("starting Postgres 18…");
-        let pg = PgContainer::start(pg_args).await.unwrap();
+        // `--pg-in-memory 1`: its files in a tmpfs, so that two runs differ by the router and not
+        // by what the disk was doing.
+        let files: &[&str] =
+            if args.get("pg-in-memory", 0u32) == 1 { &["--tmpfs", "/var/lib/postgresql:rw,size=6g"] } else { &[] };
+        let pg = PgContainer::start_with(files, pg_args).await.unwrap();
         let pg_bridge = pg.bridge_addr().await.unwrap();
         let mut roles = Vec::new();
         for r in ["app", "migration", "readonly"] {
@@ -609,7 +613,8 @@ fn host_gid() -> String {
 /// connections (`-C`, 10 clients). One run of each; the workflow alternates commits and takes
 /// medians. Every result is one `bench` line: target, script, mode, clients, tps, p50, p95, p99
 /// (ms), failed (transactions, and clients that aborted), router CPU per transaction (µs), CPUs busy with pgbench, CPUs busy with Postgres.
-/// `--direct 0` leaves the direct runs out; `--pg-cpus`, `--bench-cpus` and `--jobs` place them.
+/// `--direct 0` leaves the direct runs out, `--router 0` those through the router; `--pg-cpus`,
+/// `--bench-cpus` and `--jobs` place them.
 async fn pgbench(args: &Args) {
     let seconds = args.get("seconds", 10u32);
     let clients: Vec<u32> = args
@@ -619,6 +624,8 @@ async fn pgbench(args: &Args) {
         .filter_map(|c| c.trim().parse().ok())
         .collect();
     let with_direct = args.get("direct", 1u32) == 1;
+    let with_router = args.get("router", 1u32) == 1;
+    let scale = args.get("scale", 10u32).to_string();
     let out = PathBuf::from(args.string("out").unwrap_or_else(|| "bench/out".into()));
     // Docker bind mounts need an absolute path.
     std::fs::create_dir_all(&out).unwrap();
@@ -639,7 +646,7 @@ async fn pgbench(args: &Args) {
     let pg_pw = &stack.pg.superuser_password;
     let direct = format!("postgresql://postgres:{pg_pw}@{}/main", stack.pg_bridge);
     let routed = format!("postgresql://app.{}:{pw}@127.0.0.1:{}/main", db.db_ref, stack.router_pg.port());
-    eprintln!("initialising pgbench (scale 10)…");
+    eprintln!("initialising pgbench (scale {scale})…");
     let init_name = format!("{}{}-pgbench-init", docker::NAME_PREFIX, std::process::id());
     docker::docker(&[
         "run",
@@ -652,7 +659,7 @@ async fn pgbench(args: &Args) {
         "pgbench",
         "-i",
         "-s",
-        "10",
+        &scale,
         "-q",
         &direct,
     ])
@@ -667,7 +674,7 @@ async fn pgbench(args: &Args) {
         .await
         .unwrap();
     println!(
-        "pgbench, {seconds} s per run, -j {} (one per client for -M prepared but select), scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
+        "pgbench, {seconds} s per run, -j {} (one per client for -M prepared but select), scale {scale}, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
         opts.jobs,
         db.pool_size,
         args.string("pg-cpus").unwrap_or_else(|| "all".into()),
@@ -739,6 +746,9 @@ async fn pgbench(args: &Args) {
                 r.router_cpu_us = (proc_ticks(b.pid) - ticks) as f64 * 10_000.0 / transactions;
             }
             print_bench("pgbouncer", script, mode, *c, &r);
+        }
+        if !with_router {
+            continue;
         }
         let ticks = stack.cpu_ticks();
         let perf = profile.as_ref().map(|dir| {

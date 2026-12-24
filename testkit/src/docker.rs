@@ -69,6 +69,11 @@ impl PgContainer {
     /// Starts a container and waits until it accepts TCP connections.
     /// `postgres_args` go to the server (`-c max_connections=…`).
     pub async fn start(postgres_args: &[&str]) -> Result<Self, String> {
+        Self::start_with(&[], postgres_args).await
+    }
+
+    /// [`Self::start`] with more options for `docker run`.
+    pub async fn start_with(docker_args: &[&str], postgres_args: &[&str]) -> Result<Self, String> {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("{NAME_PREFIX}{}-{n}", std::process::id());
         let password = crate::routes::new_password();
@@ -89,9 +94,9 @@ impl PgContainer {
             "-e",
             "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust",
             "--shm-size=256m",
-            PG_IMAGE,
-            "postgres",
         ];
+        args.extend_from_slice(docker_args);
+        args.extend([PG_IMAGE, "postgres"]);
         args.extend_from_slice(postgres_args);
         docker(&args).await?;
         let c = Self { name, superuser_password: password, removed: false };
