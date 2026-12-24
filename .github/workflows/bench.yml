@@ -1,6 +1,9 @@
-# Benchmarks of two commits on the same runner, the release binary of each built as shipped
-# (Dockerfile): pgbench through the router, directly and through PgBouncer, and 5 000 idle
-# clients, base and head alternately. Push to bench/<topic>; BASE is the commit to compare with.
+# Benchmarks of two commits, the release binary of each built as shipped (Dockerfile): pgbench
+# through the router with 10, 60 and 600 clients, base and head in turns on the same runner (one
+# runner for each number of clients), directly and through PgBouncer beside them, and 5 000 idle
+# clients. Both sides get the same runs, each on a Postgres of its own with its files in memory, and
+# they change places from round to round: what differs is the router. Push to bench/<topic>; BASE
+# is the commit to compare with.
 # Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
 name: bench
 
@@ -22,9 +25,9 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  bench:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -34,8 +37,8 @@ jobs:
           set -euo pipefail
           base="${{ inputs.base }}"
           git worktree add -q ../base "origin/${base:-main}"
-          echo "BASE=$(git -C ../base rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "HEAD_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          mkdir -p bins
+          echo "base $(git -C ../base rev-parse --short HEAD), head $(git rev-parse --short HEAD)" | tee bins/commits
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Router binary of the head
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -62,37 +65,100 @@ jobs:
             CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
             CARGO_PROFILE_RELEASE_STRIP=false
           cache-from: type=gha,scope=oxarium-router
-      - name: PgBouncer, perf and strace
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q pgbouncer strace "linux-tools-$(uname -r)" linux-tools-common >/dev/null
-          sudo systemctl stop pgbouncer || true
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
-          /usr/sbin/pgbouncer --version
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: attack
       - name: devstack (of the head)
-        run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
-      - name: Base and head, alternately, three rounds
+        run: |
+          cargo build --release --locked -p oxarium-router-testkit --bin devstack
+          for side in base head perf; do cp "out/$side/oxarium-router" "bins/$side"; done
+          cp target/release/devstack bins/
+          tar -cf bins.tar bins
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bins
+          path: bins.tar
+          retention-days: 3
+
+  turns:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        clients: [10, 60, 600]
+    env:
+      CLIENTS: ${{ matrix.clients }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bins
+      - name: PgBouncer
+        run: |
+          set -euo pipefail
+          tar -xf bins.tar
+          cat bins/commits
+          sudo apt-get update -q
+          sudo apt-get install -y -q pgbouncer >/dev/null
+          sudo systemctl stop pgbouncer || true
+          /usr/sbin/pgbouncer --version
+      - name: Base and head in turns, six rounds
         run: |
           set -euo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
+          connect=0
+          if [ "$CLIENTS" = 10 ]; then connect=1; fi
+          run() {
+            bins/devstack pgbench --out bench/out --seconds 10 --clients "$CLIENTS" --pool-size 15 \
+              --pg-in-memory 1 --scale 50 --scripts select,tpcb,insert16,insert60 --connect "$connect" "$@"
+            rm -rf bench/out
+          }
+          for round in 1 2 3 4 5 6; do
+            sides=(base head)
+            if [ $((round % 2)) = 0 ]; then sides=(head base); fi
+            for side in "${sides[@]}"; do
+              echo "## $side, round $round" | tee -a bench.txt
+              run --router-bin "bins/$side" --direct 0 | sed "s/^bench router /bench $side /" | tee -a bench.txt
+            done
+            if [ "$round" = 3 ]; then
+              echo "## beside them" | tee -a bench.txt
+              run --router-bin bins/base --router 0 --direct 1 --pgbouncer /usr/sbin/pgbouncer | tee -a bench.txt
+            fi
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: bench-${{ matrix.clients }}
+          path: bench.txt
+          retention-days: 14
+
+  idle:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bins
+      - name: perf and strace
+        run: |
+          set -euo pipefail
+          tar -xf bins.tar
+          sudo apt-get update -q
+          sudo apt-get install -y -q strace "linux-tools-$(uname -r)" linux-tools-common >/dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
+      - name: 5 000 idle clients, base and head in turns
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
           for round in 1 2 3; do
             for side in base head; do
-              direct=0
-              bouncer=()
-              if [ "$side" = base ]; then direct=1; bouncer=(--pgbouncer /usr/sbin/pgbouncer); fi
-              echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
-              target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
-                --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" "${bouncer[@]}" \
-                --scripts select,tpcb,insert16,insert60 \
-                | sed "s/^bench router /bench $side /; s/^bench direct /bench direct /" | tee -a bench.txt
-              target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
+              echo "## $side, round $round" | tee -a bench.txt
+              bins/devstack idle --router-bin "bins/$side" --clients 5000 --databases 100 | tee -a bench.txt
             done
           done
       - name: Where the router's CPU goes (the head, 60 clients, select-only, prepared)
@@ -101,7 +167,7 @@ jobs:
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
           mkdir -p bench/profile
-          target/release/devstack pgbench --router-bin out/perf/oxarium-router --out bench/out/profile \
+          bins/devstack pgbench --router-bin bins/perf --out bench/out/profile \
             --seconds 10 --clients 60 --scripts select --modes prepared --connect 0 --direct 0 --pool-size 15 \
             --profile bench/profile | tee -a profile.txt
           perf report -i bench/profile/perf.data --stdio --no-children -g none --sort symbol --percent-limit 0.2 2>/dev/null \
@@ -109,34 +175,64 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
-          name: profile
+          name: bench-idle
           path: |
             bench/profile
             profile.txt
             bench.txt
           retention-days: 14
+
+  medians:
+    needs: [turns, idle]
+    if: success() || failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bench-*
+          path: parts
       - name: Medians
-        if: success() || failure()
         run: |
           set +e -o pipefail
           python3 - <<'PY' | tee medians.txt
-          import collections, statistics, sys
+          import collections, glob, statistics, sys
           runs = collections.defaultdict(list)
-          for line in open("bench.txt"):
-              f = line.split()
-              if len(f) == 13 and f[0] == "bench":
-                  runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
-          print(f"{'target':<8} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7} {'pgbench':>7} {'pg':>5}  runs")
-          for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), k[0])):
-              cols = list(zip(*runs[key]))
-              m = [statistics.median(c) for c in cols]
-              print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f} {m[6]:>7.2f} {m[7]:>5.2f}  {len(cols[0])}")
-          print("pgbench, pg: CPUs busy during the run (pgbench and the router share CPUs 2-3 in the pool runs)")
-          bad = [k for k, v in runs.items() if any(r[4] > 0 for r in v)]
+          for part in sorted(glob.glob("parts/*/bench.txt")):
+              for line in open(part):
+                  f = line.split()
+                  if len(f) == 13 and f[0] == "bench":
+                      runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
+          mid = lambda key, i: statistics.median(r[i] for r in runs[key]) if key in runs else 0.0
+          def spread(key, i):
+              v = [r[i] for r in runs[key]]
+              return (max(v) - min(v)) / max(statistics.median(v), 1e-9) * 100
+          print("Medians of the rounds, base -> head. ±: how far the rounds of base lie apart. '<': worse by more than the")
+          print("rounds of either side differ by half. cpu: the router's, µs per transaction.")
+          print(f"{'script':<8} {'mode':<8} {'clients':>7} | {'tps':>17} {'':>7} {'±':>5} | {'p50 ms':>17} | {'p95 ms':>17} {'±':>5} | {'p99 ms':>17} {'±':>5} | {'cpu':>13} | {'pgbouncer':>9} {'cpu':>5} {'direct':>7}")
+          for _, s, m, c in sorted((k for k in runs if k[0] == "base"), key=lambda k: (k[1], k[2], int(k[3]))):
+              b, h = ("base", s, m, c), ("head", s, m, c)
+              if h not in runs:
+                  continue
+              cell = lambda i, d: f"{mid(b, i):>7.{d}f} -> {mid(h, i):<7.{d}f}"
+              worse = lambda i, up: "<" if (mid(h, i) - mid(b, i)) * up / max(mid(b, i), 1e-9) * 100 > max(spread(b, i), spread(h, i)) / 2 else " "
+              gain = (mid(h, 0) / max(mid(b, 0), 1e-9) - 1) * 100
+              d = lambda i: 0 if mid(b, i) >= 100 else 2
+              print(f"{s:<8} {m:<8} {c:>7} | {cell(0, 0)} {gain:>+6.1f}%{worse(0, -1)}{spread(b, 0):>4.1f} | {cell(1, d(1))}{worse(1, 1)}| {cell(2, d(2))}{worse(2, 1)}{spread(b, 2):>4.0f} | {cell(3, d(3))}{worse(3, 1)}{spread(b, 3):>4.0f} | {mid(b, 5):>5.1f} -> {mid(h, 5):<5.1f}| {mid(('pgbouncer', s, m, c), 0):>9.0f} {mid(('pgbouncer', s, m, c), 5):>5.1f} {mid(('direct', s, m, c), 0):>7.0f}")
+          bad = [k for k, v in runs.items() if any(r[4] > 0 or r[0] == 0 for r in v)]
           for k in bad:
               print("FAILED:", " ".join(k))
+          print()
+          for line in open("parts/bench-idle/bench.txt"):
+              print(line, end="")
           sys.exit(1 if bad else 0)
           PY
           status=$?
-          { echo '```'; cat medians.txt; echo; [ -f profile.txt ] && cat profile.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat medians.txt; echo; cat parts/bench-idle/profile.txt; echo; cat parts/*/bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: medians
+          path: medians.txt
+          retention-days: 30
