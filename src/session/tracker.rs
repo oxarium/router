@@ -683,6 +683,11 @@ impl Tracker {
         Ok(())
     }
 
+    /// Whether rows go to the client as they are: they answer a query or an `Execute` of its own.
+    pub fn rows_pass(&self) -> bool {
+        matches!(self.fifo.front(), Some(Expect::Execute | Expect::Query))
+    }
+
     /// For a server message too large to hold whole: whether its bytes go
     /// to the client. Only row and COPY data may stream.
     pub fn stream_disposition(&self, tag: u8) -> Result<bool, TrackError> {

@@ -826,6 +826,22 @@ impl<C: ClientIo> Pump<C> {
                 s.rbuf.reserve(total - s.rbuf.len());
                 break;
             }
+            if h.tag == backend::DATA_ROW && self.tracker.rows_pass() {
+                // All rows that are here whole, in one piece.
+                let mut end = total;
+                while self.cout.len() + end < HIGH_WATER
+                    && let Ok(Some(next)) = read_header(&s.rbuf[end..], MAX_SERVER_MESSAGE)
+                    && next.tag == backend::DATA_ROW
+                    && s.rbuf.len() - end >= next.total_len()
+                {
+                    end += next.total_len();
+                }
+                self.cout.extend_from_slice(&s.rbuf[..end]);
+                s.rbuf.advance(end);
+                self.server_budget = None;
+                self.progress = true;
+                continue;
+            }
             self.tracker.on_server(h.tag, &s.rbuf[..total], &mut self.cs, &mut s.state, &mut self.cout)?;
             s.rbuf.advance(total);
             self.server_budget = None;
