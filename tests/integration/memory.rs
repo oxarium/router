@@ -230,6 +230,41 @@ pub async fn a_full_statement_share_ends_the_one_that_asks_without_stopping_the_
     Ok(())
 }
 
+/// A statement of 60 KiB waits for its share of the memory and then for a connection, one that
+/// begins small for a connection only. They are served in the order in which they came all the same.
+pub async fn a_large_message_keeps_its_place_while_it_waits_for_its_share(env: Arc<Env>) -> TestResult {
+    const LARGE: usize = 14;
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    // Three eighths of 2 MiB for the sessions of a database that hold no connection: 12 of them.
+    let h = env.router(&[("OXARIUM_ROUTER_BUFFER_BUDGET_BYTES", "2097152")]).await?;
+    let holder = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    holder.batch_execute("BEGIN").await.map_err(err("begin"))?;
+    let line = format!("line{}", env.next_id());
+    let mut inserts = Vec::new();
+    let mut came = Vec::new();
+    for i in 0..=LARGE {
+        let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+        let who = format!("{line}-{i}");
+        let body = "x".repeat(if i < LARGE { 60 << 10 } else { 1 });
+        let sql = format!("INSERT INTO router_t (tag) VALUES ('{who} {body}')");
+        inserts.push(tokio::spawn(async move { c.batch_execute(&sql).await.map_err(err("insert")) }));
+        came.push(who);
+        // The next one comes after this one stands in the queue.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    holder.batch_execute("COMMIT").await.map_err(err("commit"))?;
+    for insert in inserts {
+        insert.await.map_err(err("join"))??;
+    }
+    let served = format!("SELECT split_part(tag, ' ', 1) FROM router_t WHERE tag LIKE '{line}-%' ORDER BY id");
+    let served: Vec<String> =
+        holder.query(served.as_str(), &[]).await.map_err(err("the order"))?.iter().map(|r| r.get(0)).collect();
+    ensure(served == came, format!("served in the order {served:?}"))?;
+    h.stop().await;
+    Ok(())
+}
+
 /// 600 clients of one address at 128 MiB, half of them single `INSERT`s of 60 KiB (held whole:
 /// below what streams), half transactions with two: the sessions that wait for a connection with
 /// their message in hand never stop those that hold one (fleet-protocol.md "The routers bound

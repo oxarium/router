@@ -756,6 +756,10 @@ async fn run<C: ClientIo>(
     ctl: &SessionCtl,
     source: Option<Source>,
 ) -> Ended {
+    // How long the message that needs a server connection next waited for its share of the
+    // memory. It counts in the queue for a connection: without that a large message would stand
+    // in two queues, and every transaction that begins with a small one would pass it.
+    let mut waited = Duration::ZERO;
     loop {
         let event = std::future::poll_fn(|cx| pump.poll_run(cx)).await;
         let now = std::time::Instant::now();
@@ -763,20 +767,23 @@ async fn run<C: ClientIo>(
             pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut pump.written), Ordering::Relaxed);
         }
         match event {
-            Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
+            Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => {
+                waited = Duration::ZERO;
+            }
             Ok(Event::NeedServer) => {
+                let since = now.checked_sub(std::mem::take(&mut waited)).unwrap_or(now);
                 // An idle connection is taken at once; only a session that has to wait makes a future.
-                let got = match pool.ask(role, now) {
+                let got = match pool.ask(role, now, since) {
                     Asked::Got(conn) => Ok((conn, now)),
                     asked => {
-                        let waiting = Box::pin(pool.follow(asked, router, role, now));
+                        let waiting = Box::pin(pool.follow(asked, router, role, since));
                         unless_killed(ctl, waiting).await.map(|c| (c, std::time::Instant::now()))
                     }
                 };
                 match got {
                     Err(AcquireError::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
                     Ok((mut conn, at)) => {
-                        pool.stats.queue_wait.record(at.saturating_duration_since(now));
+                        pool.stats.queue_wait.record(at.saturating_duration_since(since));
                         pump.attached_at = Some(at);
                         if let Some(sql) = params::sync_statement(&pump.cs.wanted, &conn.state.params) {
                             frontend::put_query(&mut conn.state.wbuf, &sql);
@@ -818,16 +825,16 @@ async fn run<C: ClientIo>(
                 pool.release_at(conn, clean, now);
             }
             Ok(Event::NeedBudget(bytes)) => {
-                match Box::pin(router.budget.take(
-                    bytes,
-                    source,
-                    &pool.db_ref,
-                    pump.server.is_some(),
-                    router.config.queue_timeout,
-                ))
-                .await
+                let serving = pump.server.is_some();
+                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, serving, router.config.queue_timeout))
+                    .await
                 {
-                    Some(share) => pump.hold(share, bytes),
+                    Some(share) => {
+                        pump.hold(share, bytes);
+                        if !serving {
+                            waited = now.elapsed();
+                        }
+                    }
                     None => {
                         out_of_budget(pool, bytes);
                         fatal(&mut pump.client, &mut pump.cout, "53200", OUT_OF_BUDGET).await;

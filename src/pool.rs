@@ -249,6 +249,7 @@ enum Grant {
 
 struct Waiter {
     role: Arc<str>,
+    since: Instant,
     tx: oneshot::Sender<Grant>,
 }
 
@@ -257,6 +258,7 @@ struct PoolState {
     /// Connections open or being opened.
     total: usize,
     idle: Vec<Conn>,
+    /// In the order of `since`.
     waiters: VecDeque<Waiter>,
     upstream_gen: u64,
     closed: bool,
@@ -288,6 +290,16 @@ impl PoolState {
             dead.push(c);
         }
         None
+    }
+
+    /// At the end of the queue, unless `since` is before others began to wait.
+    fn queue(&mut self, waiter: Waiter) {
+        if self.waiters.back().is_none_or(|last| last.since <= waiter.since) {
+            self.waiters.push_back(waiter);
+        } else {
+            let place = self.waiters.partition_point(|w| w.since <= waiter.since);
+            self.waiters.insert(place, waiter);
+        }
     }
 
     /// The first waiter that still waits, taken out of the queue.
@@ -661,7 +673,9 @@ impl DbPool {
 
     /// Asks for a server connection for `role`: one look at the pool, whatever comes of it. An idle
     /// connection is the caller's at once, without a future; [`DbPool::follow`] does the rest.
-    pub fn ask(&self, role: &Arc<str>, now: Instant) -> Asked<'_> {
+    /// `since` is its place in the queue: `now`, or earlier for a client that already waited for
+    /// something else.
+    pub fn ask(&self, role: &Arc<str>, now: Instant, since: Instant) -> Asked<'_> {
         if !self.is_servable() {
             return Asked::Held;
         }
@@ -682,7 +696,7 @@ impl DbPool {
                 Asked::Slot(SlotGuard { pool: self, armed: true }, Some(st.idle.swap_remove(i)))
             } else {
                 let (tx, rx) = oneshot::channel();
-                st.waiters.push_back(Waiter { role: role.clone(), tx });
+                st.queue(Waiter { role: role.clone(), since, tx });
                 Asked::Queued(GrantGuard { pool: self, rx })
             }
         };
@@ -693,10 +707,11 @@ impl DbPool {
     /// Takes a server connection for `role`.
     pub async fn acquire(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
         let now = Instant::now();
-        self.follow(self.ask(role, now), router, role, now).await
+        self.follow(self.ask(role, now, now), router, role, now).await
     }
 
-    /// What comes after [`DbPool::ask`] (at `since`) until there is a connection. What is rare,
+    /// What comes after [`DbPool::ask`] (with the same `since`, from which the queue timeout
+    /// counts) until there is a connection. What is rare,
     /// opening one or a database that is moving, waits in a box of its own: this future is made
     /// for every transaction that finds the pool empty, and it stays small.
     pub async fn follow(
@@ -732,7 +747,7 @@ impl DbPool {
                     }
                 },
             }
-            asked = self.ask(role, Instant::now());
+            asked = self.ask(role, Instant::now(), since);
         }
     }
 
@@ -1335,6 +1350,41 @@ mod tests {
         }
         let mut next = Box::pin(pool.acquire(&router, &role));
         assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "the next one gets it at once");
+    }
+
+    /// Whoever waited for something else first (its share of the memory) stands where it would
+    /// have stood without: behind those that waited before it, before those that came later.
+    #[tokio::test]
+    async fn the_queue_is_in_the_order_in_which_its_waiters_began_to_wait() {
+        use std::task::{Context, Poll, Waker};
+        let (router, pool, role): (_, _, Arc<str>) = (router(), full_pool(1), "app".into());
+        let mut cx = Context::from_waker(Waker::noop());
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Asked at, waiting since; in the order in which they ask.
+        let mut waiting: Vec<_> = [(10, 10), (30, 30), (40, 20), (50, 50), (60, 5)]
+            .into_iter()
+            .map(|(now, since)| {
+                let asked = pool.ask(&role, at(now), at(since));
+                (since, Box::pin(pool.follow(asked, &router, &role, at(since))))
+            })
+            .collect();
+        let (mut c, _peer) = conn(&role).await;
+        for expected in [5, 10, 20, 30, 50] {
+            pool.release(c, true);
+            let mut served = Vec::new();
+            waiting.retain_mut(|(since, w)| match w.as_mut().poll(&mut cx) {
+                Poll::Ready(got) => {
+                    served.push((*since, got.unwrap()));
+                    false
+                }
+                Poll::Pending => true,
+            });
+            assert_eq!(served.len(), 1, "one connection, one waiter");
+            let (since, conn) = served.remove(0);
+            assert_eq!(since, expected);
+            c = conn;
+        }
     }
 
     /// The same for a slot: a connection closed instead of reused gives its slot to the waiter

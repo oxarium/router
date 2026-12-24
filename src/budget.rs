@@ -14,7 +14,8 @@
 //! never waits for what only a session without one can give back: of what passes, a quarter of
 //! each cap (the total, the database's, the address's) is for sessions that hold one, and those
 //! are served first. Otherwise those with a share wait for a connection and those with a
-//! connection for a share, until the time limit.
+//! connection for a share, until the time limit. What a message waited for its share counts in the
+//! queue for a server connection (crate::pool), so it does not wait twice.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
