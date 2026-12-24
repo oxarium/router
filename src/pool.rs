@@ -213,8 +213,12 @@ impl SessionCtl {
         KillReason::from_u8(self.kill.load(Ordering::Acquire))
     }
 
+    /// The reason the session is told to end, with the task registered for the next one when there
+    /// is none yet or it is only [`KillReason::Leaving`] (which the end of the grace replaces).
     pub fn poll_killed(&self, cx: &mut Context<'_>) -> Option<KillReason> {
-        if let Some(r) = self.killed() {
+        if let Some(r) = self.killed()
+            && r != KillReason::Leaving
+        {
             return Some(r);
         }
         self.waker.register(cx.waker());
