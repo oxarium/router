@@ -1315,7 +1315,10 @@ mod tests {
         ctl.kill(KillReason::Leaving);
         ctl.kill(KillReason::Pressure);
         assert_eq!(ctl.killed(), Some(KillReason::Shutdown), "a real reason stays");
-        assert_eq!(KillReason::Leaving.error(), KillReason::Shutdown.error(), "the same last word");
+        let (leaving, shutdown) = (KillReason::Leaving.error(), KillReason::Shutdown.error());
+        assert_eq!(leaving.0, shutdown.0, "the same SQLSTATE");
+        assert!(leaving.1.starts_with(shutdown.1), "the shutdown's last word …");
+        assert!(leaving.1.ends_with("nothing was running"), "… and that nothing ran");
     }
 
     fn pool(size: usize) -> Arc<DbPool> {
