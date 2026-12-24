@@ -58,8 +58,10 @@ jobs:
           { nproc; grep -m 1 'model name' /proc/cpuinfo; free -m | sed -n 2p; /usr/sbin/pgbouncer --version | head -n 1; } | tee machine.txt
           for round in 1 2 3; do
             echo "## round $round" | tee -a bench.txt
+            # The last round's closed connections are gone: each begins the same.
+            [ "$round" = 1 ] || sleep 65
             target/release/devstack pgbench --router-bin out/router/oxarium-router --out "bench/out/$round" \
-              --seconds 10 --clients 10,60,600 --pool-size 15 --direct 1 --idle 5000 \
+              --turn "$round" --seconds 10 --clients 10,60,600 --pool-size 15 --direct 1 --idle 5000 \
               --pgbouncer /usr/sbin/pgbouncer --supavisor "$SUPAVISOR" \
               --scripts select,tpcb | tee -a bench.txt
           done

@@ -720,6 +720,7 @@ async fn pgbench(args: &Args) {
         others.push(Other::supavisor(&image, &stack, db.pool_size, allowed).await);
     }
     let profile = args.string("profile").map(PathBuf::from);
+    let turn = args.get("turn", 0usize);
     for (script, extra, c) in &runs {
         let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
         let extra = &extra;
@@ -732,15 +733,14 @@ async fn pgbench(args: &Args) {
             let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, jobs, &opts).await;
             print_bench("direct", script, mode, *c, &d);
         }
-        for o in &others {
-            let before = o.cpu_us().await;
-            let mut r =
-                run_pgbench(&out, &format!("{}-{label}", o.name), &o.url(), extra, seconds, *c, jobs, &opts).await;
-            let transactions = r.tps * f64::from(seconds);
-            if transactions > 0.0 {
-                r.router_cpu_us = o.cpu_us().await.saturating_sub(before) as f64 / transactions;
-            }
-            print_bench(o.name, script, mode, *c, &r);
+        // Each round (`--turn`) begins with another pooler: TPC-B's tables grow from run to run.
+        // `None` is this router.
+        let mut order: Vec<Option<&Other>> = others.iter().map(Some).chain([None]).collect();
+        let by = turn % order.len();
+        order.rotate_left(by);
+        let ours = order.iter().position(Option::is_none).unwrap_or(0);
+        for o in order[..ours].iter().flatten() {
+            other_run(o, script, mode, &label, &out, extra, seconds, *c, jobs, &opts).await;
         }
         let ticks = stack.cpu_ticks();
         let perf = profile.as_ref().map(|dir| {
@@ -761,6 +761,9 @@ async fn pgbench(args: &Args) {
             rt.router_cpu_us = (stack.cpu_ticks() - ticks) as f64 * 10_000.0 / transactions;
         }
         print_bench("router", script, mode, *c, &rt);
+        for o in order[ours..].iter().flatten() {
+            other_run(o, script, mode, &label, &out, extra, seconds, *c, jobs, &opts).await;
+        }
         if let (Some(mut perf), Some(dir)) = (perf, &profile) {
             let _ = perf.wait().await;
             strace_run(&out, dir, &stack, &routed, extra, seconds, *c, jobs, &opts, &label).await;
@@ -789,6 +792,29 @@ async fn pgbench(args: &Args) {
         o.stop().await;
     }
     stack.stop().await;
+}
+
+/// One run through another pooler, with the CPU time a transaction cost it.
+#[allow(clippy::too_many_arguments)]
+async fn other_run(
+    o: &Other,
+    script: &str,
+    mode: &str,
+    label: &str,
+    out: &std::path::Path,
+    extra: &[&str],
+    seconds: u32,
+    clients: u32,
+    jobs: u32,
+    opts: &BenchOpts,
+) {
+    let before = o.cpu_us().await;
+    let mut r = run_pgbench(out, &format!("{}-{label}", o.name), &o.url(), extra, seconds, clients, jobs, opts).await;
+    let transactions = r.tps * f64::from(seconds);
+    if transactions > 0.0 {
+        r.router_cpu_us = o.cpu_us().await.saturating_sub(before) as f64 / transactions;
+    }
+    print_bench(o.name, script, mode, clients, &r);
 }
 
 /// System calls of the router per transaction: `strace -c -f` attached for 3 s in the middle of
@@ -915,7 +941,9 @@ impl Other {
     /// connection. Its pool holds one connection and up to `pool` more.
     async fn supavisor(image: &str, stack: &Stack, pool: u32, clients: u32) -> Self {
         let pw = &stack.pg.superuser_password;
-        let (host, port) = (stack.pg_bridge.ip().to_string(), free_port().port());
+        // Not from the range that connections take their own ports from: Supavisor listens on every
+        // address, and a port where a client's closed connection still waits is refused to it.
+        let (host, port) = (stack.pg_bridge.ip().to_string(), 16_543);
         stack.pg.psql("CREATE SCHEMA IF NOT EXISTS _supavisor").await.unwrap();
         let tenant = format!(
             "{{:ok, _}} = Application.ensure_all_started(:supavisor)\n\
@@ -931,9 +959,9 @@ impl Other {
         let env = [
             format!("DATABASE_URL=ecto://postgres:{pw}@{host}:{}/main", stack.pg_bridge.port()),
             "DB_POOL_SIZE=5".into(),
-            format!("PORT={}", free_port().port()),
+            "PORT=14000".into(),
             format!("PROXY_PORT_TRANSACTION={port}"),
-            format!("PROXY_PORT_SESSION={}", free_port().port()),
+            "PROXY_PORT_SESSION=15432".into(),
             format!("SECRET_KEY_BASE={}", "k".repeat(64)),
             format!("VAULT_ENC_KEY={}", "v".repeat(32)),
             "API_JWT_SECRET=bench".into(),
@@ -989,7 +1017,11 @@ impl Other {
             };
             if Instant::now() > deadline {
                 let logs = match &self.runs {
-                    Runs::Container(name) => docker::docker(&["logs", "--tail", "60", name]).await.unwrap_or_default(),
+                    Runs::Container(name) => {
+                        let said = Command::new("docker").args(["logs", "--tail", "200", name]).output().await;
+                        said.map(|o| [o.stdout, o.stderr].map(|s| String::from_utf8_lossy(&s).into_owned()).concat())
+                            .unwrap_or_default()
+                    }
                     Runs::Process(..) => String::new(),
                 };
                 panic!("{} does not answer: {e}\n{logs}", self.name);
