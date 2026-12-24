@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: node-postgres
-        run: npm install --no-save --no-audit --no-fund pg@8.13.1 && node node.mjs
+        run: npm install --no-save --no-audit --no-fund pg@8.13.1 && node node.mjs && node node_docs.mjs
       - name: asyncpg and psycopg
         run: |
           python3 -m venv /tmp/venv
