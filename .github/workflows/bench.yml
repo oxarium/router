@@ -89,9 +89,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        clients: [10, 60, 600]
+        first: [base, head]
     env:
-      CLIENTS: ${{ matrix.clients }}
+      CLIENTS: 600
+      FIRST: ${{ matrix.first }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -105,7 +106,7 @@ jobs:
           sudo apt-get install -y -q pgbouncer >/dev/null
           sudo systemctl stop pgbouncer || true
           /usr/sbin/pgbouncer --version
-      - name: Base and head in turns, six rounds
+      - name: Base and head in turns, eight rounds
         run: |
           set -euo pipefail
           ulimit -n 65536
@@ -114,25 +115,21 @@ jobs:
           if [ "$CLIENTS" = 10 ]; then connect=1; fi
           run() {
             bins/devstack pgbench --out bench/out --seconds 10 --clients "$CLIENTS" --pool-size 15 \
-              --pg-in-memory 1 --scale 50 --scripts select,tpcb,insert16,insert60 --connect "$connect" "$@"
+              --pg-in-memory 1 --scale 50 --scripts select,tpcb,insert60 --connect "$connect" "$@"
             rm -rf bench/out
           }
-          for round in 1 2 3 4 5 6; do
-            sides=(base head)
-            if [ $((round % 2)) = 0 ]; then sides=(head base); fi
+          for round in 1 2 3 4 5 6 7 8; do
+            # One pair keeps base first in every round, the other head first.
+            if [ "$FIRST" = base ]; then sides=(base head); else sides=(head base); fi
             for side in "${sides[@]}"; do
               echo "## $side, round $round" | tee -a bench.txt
               run --router-bin "bins/$side" --direct 0 | sed "s/^bench router /bench $side /" | tee -a bench.txt
             done
-            if [ "$round" = 3 ]; then
-              echo "## beside them" | tee -a bench.txt
-              run --router-bin bins/base --router 0 --direct 1 --pgbouncer /usr/sbin/pgbouncer | tee -a bench.txt
-            fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
-          name: bench-${{ matrix.clients }}
+          name: bench-600-${{ matrix.first }}-first
           path: bench.txt
           retention-days: 14
 
