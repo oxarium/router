@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::budget::Source;
 use crate::params::{self, ParamMap};
-use crate::pool::{AcquireError, DbPool, KillReason, SessionCtl};
+use crate::pool::{AcquireError, Asked, DbPool, KillReason, SessionCtl};
 use crate::prepared::ClientStatements;
 use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
@@ -709,16 +709,13 @@ enum Ended {
     Error,
 }
 
-/// Waits for a server connection, or [`AcquireError::Killed`] if the session is killed meanwhile
-/// (a waiting session is not polled otherwise). One level of `Result`: the value of the `match`
-/// over it lives across the awaits in its arms, in every idle session.
-async fn wait_for_server(
-    router: &Router,
-    pool: &DbPool,
-    role: &Arc<str>,
+/// A server connection, or [`AcquireError::Killed`] if the session is killed while it waits (it
+/// is not polled otherwise). One level of `Result`: the value of the `match` over it lives across
+/// the awaits in its arms, in every idle session.
+async fn unless_killed(
     ctl: &SessionCtl,
+    mut waiting: std::pin::Pin<Box<impl Future<Output = Result<Conn, AcquireError>>>>,
 ) -> Result<Conn, AcquireError> {
-    let mut waiting = Box::pin(pool.acquire(router, role));
     std::future::poll_fn(|cx| {
         // The connection first: a kill that came with it ends the session at its next step, with
         // the connection given back as clean as it is.
@@ -762,9 +759,12 @@ async fn run<C: ClientIo>(
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
             Ok(Event::NeedServer) => {
                 // An idle connection is taken at once; only a session that has to wait makes a future.
-                let got = match pool.try_acquire(role, now) {
-                    Some(conn) => Ok((conn, now)),
-                    None => wait_for_server(router, pool, role, ctl).await.map(|c| (c, std::time::Instant::now())),
+                let got = match pool.ask(role, now) {
+                    Asked::Got(conn) => Ok((conn, now)),
+                    asked => {
+                        let waiting = Box::pin(pool.follow(asked, router, role, now));
+                        unless_killed(ctl, waiting).await.map(|c| (c, std::time::Instant::now()))
+                    }
                 };
                 match got {
                     Err(AcquireError::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
