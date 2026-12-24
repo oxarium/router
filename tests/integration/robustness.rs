@@ -525,11 +525,12 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
         let tag = format!("replace-{}", db.db_ref);
         let config = old.config(&user("app", &db), &pw["app"]);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t0 = Instant::now();
         let mut tasks = Vec::new();
         for _ in 0..clients {
             let (config, stop, tag) = (config.clone(), stop.clone(), tag.clone());
             tasks.push(tokio::spawn(async move {
-                // (done, cut, ended between, latencies of the transactions in µs)
+                // (done, cut, ended between, (start since t0, latency) of each transaction in µs)
                 let (mut done, mut cut, mut between, mut took) = (0u64, 0u64, 0u64, Vec::new());
                 let mut client = None;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -560,7 +561,10 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
                     {
                         Ok(()) => {
                             done += 1;
-                            took.push(started.elapsed().as_micros() as u64);
+                            took.push((
+                                started.duration_since(t0).as_micros() as u64,
+                                started.elapsed().as_micros() as u64,
+                            ));
                         }
                         Err(_) => {
                             cut += 1;
@@ -578,6 +582,7 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
         oxarium_router::shutdown(&old.router).await;
         let replaced_in = replaced_at.elapsed();
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let ended = t0.elapsed().as_micros() as u64;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let (mut done, mut cut, mut between, mut took) = (0, 0, 0, Vec::new());
         for task in tasks {
@@ -587,15 +592,19 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
             between += b;
             took.extend(t);
         }
-        took.sort_unstable();
-        let p = |q: f64| took.get(((took.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0);
+        let from = replaced_at.duration_since(t0).as_micros() as u64;
+        let to = from + replaced_in.as_micros() as u64;
+        let mut phases = String::new();
+        for (name, a, b) in [("before", 0, from), ("during", from, to), ("after", to, ended)] {
+            let mut l: Vec<u64> = took.iter().filter(|(s, _)| (a..b).contains(s)).map(|(_, l)| *l).collect();
+            l.sort_unstable();
+            let p = |q: f64| l.get(((l.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or(0);
+            let rate = l.len() as f64 / ((b - a).max(1) as f64 / 1e6);
+            phases.push_str(&format!("; {name}: {rate:.0}/s p50 {} µs p99 {} µs max {} µs", p(0.5), p(0.99), p(1.0)));
+        }
         eprintln!(
             "replacement, {clients} clients: {done} transactions, {cut} cut, {between} connections ended between two, \
-             p50 {} µs, p99 {} µs, max {} µs, old router gone after {replacing:?}",
-            p(0.5),
-            p(0.99),
-            p(1.0),
-            replacing = replaced_in
+             old router gone after {replaced_in:?}{phases}"
         );
         new.stop().await;
         if cut > 0 || done == 0 {
