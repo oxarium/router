@@ -1,17 +1,12 @@
-# Benchmarks of two commits on the same runner, the release binary of each built as shipped
-# (Dockerfile): pgbench through the router, directly and through PgBouncer, and 5 000 idle
-# clients, base and head alternately. Push to bench/<topic>; BASE is the commit to compare with.
-# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+# This router, Supavisor and PgBouncer on one machine: the same Postgres, the same number of server
+# connections, transaction mode, pgbench. Everything shares the runner's CPUs, as on one server.
+# Push to bench/supavisor. Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
 name: bench
 
 on:
   push:
-    branches: ["bench/**"]
-  workflow_dispatch:
-    inputs:
-      base:
-        description: "ref to compare with"
-        default: main
+    branches: ["bench/supavisor"]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -20,6 +15,8 @@ env:
   RUST_VERSION: "1.100.1"
   CARGO_TERM_COLOR: never
   DOCKER_BUILD_RECORD_UPLOAD: "false"
+  # supabase/supavisor:2.10.6
+  SUPAVISOR: supabase/supavisor@sha256:add87f574aa2d4b6de482c39b78c335496b6d6966ee1d678724dfa5856b1ad96
 
 jobs:
   bench:
@@ -27,116 +24,80 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - name: The base commit
-        run: |
-          set -euo pipefail
-          base="${{ inputs.base }}"
-          git worktree add -q ../base "origin/${base:-main}"
-          echo "BASE=$(git -C ../base rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "HEAD_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Router binary of the head
+      - name: Router binary, as shipped
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           platforms: linux/amd64
-          outputs: type=local,dest=out/head
+          outputs: type=local,dest=out/router
           cache-from: type=gha,scope=oxarium-router
-          cache-to: type=gha,scope=oxarium-router,mode=max
-      - name: Router binary of the base
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: ../base
-          platforms: linux/amd64
-          outputs: type=local,dest=out/base
-          cache-from: type=gha,scope=oxarium-router
-      - name: Router binary of the head, with line tables (perf only)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          platforms: linux/amd64
-          outputs: type=local,dest=out/perf
-          build-args: |
-            CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-            CARGO_PROFILE_RELEASE_STRIP=false
-          cache-from: type=gha,scope=oxarium-router
-      - name: PgBouncer, perf and strace
+      - name: The newest PgBouncer (PostgreSQL's own apt repository)
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y -q pgbouncer strace "linux-tools-$(uname -r)" linux-tools-common >/dev/null
+          sudo apt-get install -y -q postgresql-common >/dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          sudo apt-get install -y -q pgbouncer >/dev/null
           sudo systemctl stop pgbouncer || true
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
           /usr/sbin/pgbouncer --version
+      - name: Supavisor's image
+        run: docker pull -q "$SUPAVISOR" && docker image inspect -f '{{.Size}}' "$SUPAVISOR"
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: attack
-      - name: devstack (of the head)
+      - name: devstack
         run: cargo build --release --locked -p oxarium-router-testkit --bin devstack
-      - name: Base and head, alternately, three rounds
+      - name: The poolers in turns, three rounds
         run: |
           set -euo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
+          { nproc; grep -m 1 'model name' /proc/cpuinfo; free -m | sed -n 2p; /usr/sbin/pgbouncer --version | head -n 1; } | tee machine.txt
           for round in 1 2 3; do
-            for side in base head; do
-              direct=0
-              bouncer=()
-              if [ "$side" = base ]; then direct=1; bouncer=(--pgbouncer /usr/sbin/pgbouncer); fi
-              echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
-              target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
-                --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" "${bouncer[@]}" \
-                --scripts select,tpcb,insert16,insert60 \
-                | sed "s/^bench router /bench $side /; s/^bench direct /bench direct /" | tee -a bench.txt
-              target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
-            done
+            echo "## round $round" | tee -a bench.txt
+            target/release/devstack pgbench --router-bin out/router/oxarium-router --out "bench/out/$round" \
+              --seconds 10 --clients 10,60,600 --pool-size 15 --direct 1 --idle 5000 \
+              --pgbouncer /usr/sbin/pgbouncer --supavisor "$SUPAVISOR" \
+              --scripts select,tpcb | tee -a bench.txt
           done
-      - name: Where the router's CPU goes (the head, 60 clients, select-only, prepared)
-        run: |
-          set -euo pipefail
-          ulimit -n 65536
-          export UID_GID="$(id -u):$(id -g)"
-          mkdir -p bench/profile
-          target/release/devstack pgbench --router-bin out/perf/oxarium-router --out bench/out/profile \
-            --seconds 10 --clients 60 --scripts select --modes prepared --connect 0 --direct 0 --pool-size 15 \
-            --profile bench/profile | tee -a profile.txt
-          perf report -i bench/profile/perf.data --stdio --no-children -g none --sort symbol --percent-limit 0.2 2>/dev/null \
-            | grep -v -e '^#' -e '^$' | sed -n 1,60p | tee -a profile.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: success() || failure()
-        with:
-          name: profile
-          path: |
-            bench/profile
-            profile.txt
-            bench.txt
-          retention-days: 14
       - name: Medians
         if: success() || failure()
         run: |
           set +e -o pipefail
           python3 - <<'PY' | tee medians.txt
-          import collections, statistics, sys
-          runs = collections.defaultdict(list)
+          import collections, statistics
+          runs, idle = collections.defaultdict(list), collections.defaultdict(list)
           for line in open("bench.txt"):
               f = line.split()
               if len(f) == 13 and f[0] == "bench":
                   runs[tuple(f[1:5])].append([float(x) for x in f[5:]])
-          print(f"{'target':<8} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7} {'pgbench':>7} {'pg':>5}  runs")
-          for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), k[0])):
+              elif len(f) == 6 and f[0] == "idle":
+                  idle[f[1], int(f[2])].append([float(x) for x in f[3:]])
+          order = {"direct": 0, "router": 1, "supavisor": 2, "pgbouncer": 3}
+          print(f"{'target':<10} {'script':<8} {'mode':<9} {'clients':>7} {'tps':>9} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'failed':>6} {'cpu µs':>7}  runs")
+          for key in sorted(runs, key=lambda k: (k[1], k[2], int(k[3]), order.get(k[0], 9))):
               cols = list(zip(*runs[key]))
               m = [statistics.median(c) for c in cols]
-              print(f"{key[0]:<8} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f} {m[6]:>7.2f} {m[7]:>5.2f}  {len(cols[0])}")
-          print("pgbench, pg: CPUs busy during the run (pgbench and the router share CPUs 2-3 in the pool runs)")
-          bad = [k for k, v in runs.items() if any(r[4] > 0 for r in v)]
-          for k in bad:
-              print("FAILED:", " ".join(k))
-          sys.exit(1 if bad else 0)
+              print(f"{key[0]:<10} {key[1]:<8} {key[2]:<9} {key[3]:>7} {m[0]:>9.0f} {m[1]:>8.3f} {m[2]:>8.3f} {m[3]:>8.3f} {m[4]:>6.0f} {m[5]:>7.1f}  {len(cols[0])}")
+          print()
+          print(f"{'target':<10} {'idle clients':>12} {'MiB before':>10} {'MiB with':>10} {'KiB each':>9} {'s to open':>9}")
+          for (name, n), v in sorted(idle.items(), key=lambda k: order.get(k[0][0], 9)):
+              b, a, s = (statistics.median(c) for c in zip(*v))
+              print(f"{name:<10} {n:>12} {b/1024:>10.1f} {a/1024:>10.1f} {(a-b)/n:>9.1f} {s:>9.1f}")
           PY
           status=$?
-          { echo '```'; cat medians.txt; echo; [ -f profile.txt ] && cat profile.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat machine.txt medians.txt; echo; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: poolers
+          path: |
+            machine.txt
+            medians.txt
+            bench.txt
+            bench/out/*/pgbouncer/pgbouncer.log
+          retention-days: 30

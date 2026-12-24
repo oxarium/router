@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb,insert16,insert60] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb,insert16,insert60] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--supavisor IMAGE] [--idle 5000] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -267,13 +267,7 @@ impl Stack {
         if self.container.is_some() {
             return self.memory().map_or(0, |m| m.current >> 10);
         }
-        let pid = self.router.id().unwrap_or(0);
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("VmRSS:"))
-            .and_then(|v| v.split_whitespace().next()?.parse().ok())
-            .unwrap_or(0)
+        vm_rss_kib(self.router.id().unwrap_or(0))
     }
 
     /// utime + stime of the router, in clock ticks.
@@ -633,8 +627,11 @@ async fn pgbench(args: &Args) {
     let opts =
         BenchOpts { jobs: args.get("jobs", 4u32), bench_cpus: args.string("bench-cpus"), pg: stack.pg.name.clone() };
     let (mut db, pw) = stack.database(args.get("pool-size", 5));
+    // `--idle N`: N idle clients of each pooler at the end, for its memory.
+    let idle_clients = args.get("idle", 0u32);
     // The router's caps are under test here, not a database's number of clients.
-    db.max_clients = most + 100;
+    let allowed = most.max(idle_clients) + 100;
+    db.max_clients = allowed;
     stack.wait_generation(stack.cp.add(db.clone())).await;
     let pg_pw = &stack.pg.superuser_password;
     let direct = format!("postgresql://postgres:{pg_pw}@{}/main", stack.pg_bridge);
@@ -713,11 +710,15 @@ async fn pgbench(args: &Args) {
     if args.get("connect", 1u32) == 1 {
         runs.push(("connect", ["-S", "-C", "-M", "simple"].map(String::from).to_vec(), 10));
     }
-    // `--pgbouncer PATH`: PgBouncer as a third target, transaction mode, the same pool size.
-    let bouncer = match args.string("pgbouncer") {
-        Some(bin) => Some(Bouncer::start(&bin, &out, &stack, db.pool_size, most + 100).await),
-        None => None,
-    };
+    // Other poolers as further targets, transaction mode, the same pool size: `--pgbouncer PATH`
+    // and `--supavisor IMAGE`.
+    let mut others: Vec<Other> = Vec::new();
+    if let Some(bin) = args.string("pgbouncer") {
+        others.push(Other::pgbouncer(&bin, &out, &stack, db.pool_size, allowed).await);
+    }
+    if let Some(image) = args.string("supavisor") {
+        others.push(Other::supavisor(&image, &stack, db.pool_size, allowed).await);
+    }
     let profile = args.string("profile").map(PathBuf::from);
     for (script, extra, c) in &runs {
         let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
@@ -731,14 +732,15 @@ async fn pgbench(args: &Args) {
             let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, jobs, &opts).await;
             print_bench("direct", script, mode, *c, &d);
         }
-        if let Some(b) = &bouncer {
-            let ticks = proc_ticks(b.pid);
-            let mut r = run_pgbench(&out, &format!("pgbouncer-{label}"), &b.url, extra, seconds, *c, jobs, &opts).await;
+        for o in &others {
+            let before = o.cpu_us().await;
+            let mut r =
+                run_pgbench(&out, &format!("{}-{label}", o.name), &o.url(), extra, seconds, *c, jobs, &opts).await;
             let transactions = r.tps * f64::from(seconds);
             if transactions > 0.0 {
-                r.router_cpu_us = (proc_ticks(b.pid) - ticks) as f64 * 10_000.0 / transactions;
+                r.router_cpu_us = o.cpu_us().await.saturating_sub(before) as f64 / transactions;
             }
-            print_bench("pgbouncer", script, mode, *c, &r);
+            print_bench(o.name, script, mode, *c, &r);
         }
         let ticks = stack.cpu_ticks();
         let perf = profile.as_ref().map(|dir| {
@@ -764,10 +766,28 @@ async fn pgbench(args: &Args) {
             strace_run(&out, dir, &stack, &routed, extra, seconds, *c, jobs, &opts, &label).await;
         }
     }
-    if let Some(mut b) = bouncer {
-        let _ = b.child.kill().await;
+    // Who holds how many server connections: the pools must have been the same.
+    let held = "SELECT usename, application_name, count(*) FROM pg_stat_activity \
+                WHERE datname = 'main' AND pid <> pg_backend_pid() GROUP BY 1, 2 ORDER BY 1, 2";
+    for l in stack.pg.psql(held).await.unwrap_or_default().lines() {
+        println!("server connections: {l}");
     }
     println!("router RSS after the runs: {} KiB", stack.rss_kb());
+    if idle_clients > 0 {
+        let user = format!("app.{}", db.db_ref);
+        let before = stack.rss_kb();
+        let held = hold_idle(stack.router_pg.port(), &user, &pw, idle_clients).await;
+        print_idle("router", idle_clients, before, stack.rss_kb(), held.0);
+        drop(held);
+        for o in &others {
+            let before = o.memory_kib().await;
+            let held = hold_idle(o.port, &o.user, &o.password, idle_clients).await;
+            print_idle(o.name, idle_clients, before, o.memory_kib().await, held.0);
+        }
+    }
+    for o in others {
+        o.stop().await;
+    }
     stack.stop().await;
 }
 
@@ -840,16 +860,25 @@ async fn strace_run(
     }
 }
 
-/// PgBouncer as a target beside the router: transaction mode, the router's pool size, prepared
-/// statements kept for up to 200 per connection, as the `postgres` user to `main`.
-struct Bouncer {
-    child: Child,
-    pid: u32,
-    url: String,
+/// Another pooler as a target beside the router: transaction mode, the router's pool size, as the
+/// `postgres` user to `main`, named prepared statements in transaction mode switched on.
+struct Other {
+    name: &'static str,
+    port: u16,
+    user: String,
+    password: String,
+    runs: Runs,
 }
 
-impl Bouncer {
-    async fn start(bin: &str, out: &std::path::Path, stack: &Stack, pool: u32, clients: u32) -> Self {
+/// How it runs, for its CPU time and memory.
+enum Runs {
+    Process(Child, u32),
+    Container(String),
+}
+
+impl Other {
+    /// PgBouncer: prepared statements kept for up to 200 per connection.
+    async fn pgbouncer(bin: &str, out: &std::path::Path, stack: &Stack, pool: u32, clients: u32) -> Self {
         let dir = out.join("pgbouncer");
         std::fs::create_dir_all(&dir).unwrap();
         let port = free_port().port();
@@ -869,14 +898,187 @@ impl Bouncer {
         std::fs::write(&path, ini).unwrap();
         let child = Command::new(bin).arg(&path).stdout(Stdio::null()).kill_on_drop(true).spawn().expect("pgbouncer");
         let pid = child.id().unwrap_or(0);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-            assert!(Instant::now() < deadline, "pgbouncer did not listen");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let me = Self {
+            name: "pgbouncer",
+            port,
+            user: "postgres".into(),
+            password: pw.clone(),
+            runs: Runs::Process(child, pid),
+        };
+        me.answers(Duration::from_secs(10)).await;
         println!("pgbouncer {bin} on port {port}, pool {pool}");
-        Self { child, pid, url: format!("postgresql://postgres:{pw}@127.0.0.1:{port}/main") }
+        me
     }
+
+    /// Supavisor as its image ships it, one node: the metadata in the same Postgres (read when a
+    /// pool starts), a tenant with one user as its installation guide has it, no log line per
+    /// connection. Its pool holds one connection and up to `pool` more.
+    async fn supavisor(image: &str, stack: &Stack, pool: u32, clients: u32) -> Self {
+        let pw = &stack.pg.superuser_password;
+        let (host, port) = (stack.pg_bridge.ip().to_string(), free_port().port());
+        stack.pg.psql("CREATE SCHEMA IF NOT EXISTS _supavisor").await.unwrap();
+        let tenant = format!(
+            "{{:ok, _}} = Application.ensure_all_started(:supavisor)\n\
+             {{:ok, _}} = Supavisor.Tenants.create_tenant(%{{\"external_id\" => \"bench\", \"db_host\" => \"{host}\", \
+             \"db_port\" => {}, \"db_database\" => \"main\", \"ip_version\" => \"v4\", \"require_user\" => true, \
+             \"default_pool_size\" => {pool}, \"default_max_clients\" => {clients}, \"log_connections\" => false, \
+             \"default_parameter_status\" => %{{\"server_version\" => \"18.0\"}}, \"users\" => [%{{\"db_user\" => \"postgres\", \
+             \"db_password\" => \"{pw}\", \"pool_size\" => {pool}, \"max_clients\" => {clients}, \
+             \"mode_type\" => \"transaction\", \"is_manager\" => false}}]}})",
+            stack.pg_bridge.port()
+        );
+        let name = format!("{}{}-supavisor", docker::NAME_PREFIX, std::process::id());
+        let env = [
+            format!("DATABASE_URL=ecto://postgres:{pw}@{host}:{}/main", stack.pg_bridge.port()),
+            "DB_POOL_SIZE=5".into(),
+            format!("PORT={}", free_port().port()),
+            format!("PROXY_PORT_TRANSACTION={port}"),
+            format!("PROXY_PORT_SESSION={}", free_port().port()),
+            format!("SECRET_KEY_BASE={}", "k".repeat(64)),
+            format!("VAULT_ENC_KEY={}", "v".repeat(32)),
+            "API_JWT_SECRET=bench".into(),
+            "METRICS_JWT_SECRET=bench".into(),
+            "REGION=local".into(),
+            "NODE_IP=127.0.0.1".into(),
+            "ERL_AFLAGS=-proto_dist inet_tcp".into(),
+            "NAMED_PREPARED_STATEMENTS_ENABLED=true".into(),
+            format!("TENANT={tenant}"),
+        ];
+        let mut a = vec!["run", "-d", "--name", &name, "--network", "host", "--label", "oxarium-router-test=1"];
+        a.extend(["--ulimit", "nofile=100000:100000"]);
+        for e in &env {
+            a.extend(["-e", e]);
+        }
+        let start = "/app/bin/migrate && /app/bin/supavisor eval \"$TENANT\" && exec /app/bin/server";
+        a.extend([image, "sh", "-c", start]);
+        docker::docker(&a).await.unwrap();
+        let me = Self {
+            name: "supavisor",
+            port,
+            user: "postgres.bench".into(),
+            password: pw.clone(),
+            runs: Runs::Container(name),
+        };
+        me.answers(Duration::from_secs(120)).await;
+        println!("supavisor {image} on port {port}, pool {pool}");
+        me
+    }
+
+    fn url(&self) -> String {
+        format!("postgresql://{}:{}@127.0.0.1:{}/main", self.user, self.password, self.port)
+    }
+
+    /// Waits until a query gets through.
+    async fn answers(&self, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            let e = match tokio_postgres::connect(&self.url(), NoTls).await {
+                Ok((client, conn)) => {
+                    let conn = tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let answer = client.simple_query("SELECT 1").await;
+                    drop(client);
+                    let _ = conn.await;
+                    match answer {
+                        Ok(_) => return,
+                        Err(e) => e.to_string(),
+                    }
+                }
+                Err(e) => e.to_string(),
+            };
+            if Instant::now() > deadline {
+                let logs = match &self.runs {
+                    Runs::Container(name) => docker::docker(&["logs", "--tail", "60", name]).await.unwrap_or_default(),
+                    Runs::Process(..) => String::new(),
+                };
+                panic!("{} does not answer: {e}\n{logs}", self.name);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// A line of a file of its container's cgroup, as a number.
+    async fn cgroup(&self, name: &str, file: &str, key: &str) -> u64 {
+        docker::docker(&["exec", name, "grep", &format!("^{key} "), &format!("/sys/fs/cgroup/{file}")])
+            .await
+            .ok()
+            .and_then(|o| o.split_whitespace().nth(1)?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Its CPU time so far, in µs.
+    async fn cpu_us(&self) -> u64 {
+        match &self.runs {
+            Runs::Process(_, pid) => proc_ticks(*pid) * 10_000,
+            Runs::Container(name) => self.cgroup(name, "cpu.stat", "usage_usec").await,
+        }
+    }
+
+    /// Its own memory: the RSS of a process, a container's anonymous memory (without its files).
+    async fn memory_kib(&self) -> u64 {
+        match &self.runs {
+            Runs::Process(_, pid) => vm_rss_kib(*pid),
+            Runs::Container(name) => self.cgroup(name, "memory.stat", "anon").await >> 10,
+        }
+    }
+
+    async fn stop(self) {
+        match self.runs {
+            Runs::Process(mut child, _) => {
+                let _ = child.kill().await;
+            }
+            Runs::Container(name) => {
+                let _ = docker::docker(&["rm", "-f", &name]).await;
+            }
+        }
+    }
+}
+
+/// `clients` connections that each ran one query and then stay idle for 5 s; the time it took to
+/// open them, and the connections. From 200 addresses, as many instances would.
+async fn hold_idle(port: u16, user: &str, password: &str, clients: u32) -> (f64, Vec<tokio_postgres::Client>) {
+    let started = Instant::now();
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for i in 0..clients {
+        let (user, password, sem) = (user.to_owned(), password.to_owned(), sem.clone());
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            let mut c = tokio_postgres::Config::new();
+            c.user(user).password(password).dbname("main");
+            let from = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 2, (i % 200) as u8 + 1));
+            let to = SocketAddr::from(([127, 0, 0, 1], port));
+            let socket = oxarium_router_testkit::pgraw::connect_from(from, to).await.unwrap();
+            let (client, conn) = c.connect_raw(socket, NoTls).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client.simple_query("SELECT 1").await.unwrap();
+            client
+        }));
+    }
+    let mut held = Vec::new();
+    for t in tasks {
+        held.push(t.await.unwrap());
+    }
+    let took = started.elapsed().as_secs_f64();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    (took, held)
+}
+
+fn print_idle(target: &str, clients: u32, before_kib: u64, after_kib: u64, took: f64) {
+    println!("idle {target} {clients} {before_kib} {after_kib} {took:.1}");
+}
+
+/// The RSS of a process.
+fn vm_rss_kib(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
 }
 
 fn print_bench(target: &str, script: &str, mode: &str, clients: u32, r: &BenchResult) {
