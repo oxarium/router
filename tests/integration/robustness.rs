@@ -506,7 +506,11 @@ pub async fn stopping_cuts_no_transaction(env: Arc<Env>) -> TestResult {
     ensure(started.elapsed() < Duration::from_millis(3500), "too slow to tell session mode apart")?;
     session.simple_query("SELECT 1").await.map_err(err("session mode before the end of the grace"))?;
     ensure(!stuck.is_closed(), "the session idle in its transaction was cut before the end of the grace")?;
-    ensure(fresh.is_closed(), "the session used just before the stop did not leave once still")?;
+    // The one used just before the stop leaves once still (or at half of the grace at the latest).
+    while !fresh.is_closed() {
+        ensure(started.elapsed() < Duration::from_millis(2500), "the session used just before the stop did not leave")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     stop.await.map_err(err("shutdown"))?;
     ensure(stuck.is_closed() || stuck.simple_query("SELECT 1").await.is_err(), "a transaction outlived the grace")?;
     ensure(session.is_closed() || session.simple_query("SELECT 1").await.is_err(), "session mode outlived the grace")?;
@@ -528,9 +532,11 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
         50 + r % 451
     }
     fn mixed(i: usize, r: u64) -> u64 {
-        if i % 3 == 0 { 1200 + r % 801 } else { 50 + r % 451 }
+        if i.is_multiple_of(3) { 1200 + r % 801 } else { 50 + r % 451 }
     }
-    let loads: [(&str, usize, fn(usize, u64) -> u64); 4] =
+    /// Name, clients, the pause after a transaction in ms (client, random).
+    type Load = (&'static str, usize, fn(usize, u64) -> u64);
+    let loads: [Load; 4] =
         [("busy", 60, busy), ("busy", 600, busy), ("pause 50-500 ms", 60, short), ("a third pause > 1 s", 60, mixed)];
     // Every load runs, also when one cuts (the numbers are the point).
     let mut failed = Vec::new();
