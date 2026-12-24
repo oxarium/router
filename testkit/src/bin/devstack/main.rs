@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! devstack serve   --router-bin PATH [--env-file FILE]   # run until Ctrl-C
-//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
+//! devstack pgbench --router-bin PATH [--seconds 10] [--clients 10,60,600] [--pool-size 5] [--direct 1] [--jobs 4] [--scripts select,tpcb,insert16,insert60] [--modes simple,prepared] [--connect 1] [--pgbouncer PATH] [--profile DIR] [--pg-cpus 0,1] [--bench-cpus 2,3] [--out DIR]
 //! devstack idle    --router-bin PATH [--clients 5000] [--databases 100]
 //! devstack wake    --router-bin PATH [--rounds 10] [--clients 20] [--delay-ms 400]
 //! devstack attack  --router-bin PATH --memory-mb 128 [--kernel-mb 91] [--scenario all] [--seconds 30]
@@ -465,11 +465,28 @@ async fn run_pgbench(
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("{}{}-pgbench-{label}", docker::NAME_PREFIX, std::process::id());
     let mount = format!("{}:/out", dir.display());
+    // The scripts of the insert workloads (written by `pgbench`).
+    let scripts = format!("{}:/scripts:ro", out.join("scripts").display());
     let user = format!("{}:{}", host_uid(), host_gid());
     let t = seconds.to_string();
     let c = clients.to_string();
     let j = jobs.to_string();
-    let mut a = vec!["run", "--rm", "--name", &name, "--network", "host", "--user", &user, "-v", &mount, "-w", "/out"];
+    let mut a = vec![
+        "run",
+        "--rm",
+        "--name",
+        &name,
+        "--network",
+        "host",
+        "--user",
+        &user,
+        "-v",
+        &mount,
+        "-v",
+        &scripts,
+        "-w",
+        "/out",
+    ];
     if let Some(cpus) = &opts.bench_cpus {
         a.extend(["--cpuset-cpus", cpus]);
     }
@@ -644,12 +661,13 @@ async fn pgbench(args: &Args) {
     stack
         .pg
         .psql(
-            "GRANT SELECT, INSERT, UPDATE ON pgbench_accounts, pgbench_branches, pgbench_tellers, pgbench_history TO app",
+            "GRANT SELECT, INSERT, UPDATE ON pgbench_accounts, pgbench_branches, pgbench_tellers, pgbench_history TO app; \
+             CREATE UNLOGGED TABLE IF NOT EXISTS bench_docs (body text); GRANT INSERT ON bench_docs TO app",
         )
         .await
         .unwrap();
     println!(
-        "pgbench, {seconds} s per run, -j {} (one per client for tpcb -M prepared), scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
+        "pgbench, {seconds} s per run, -j {} (one per client for -M prepared but select), scale 10, pool size {}, transaction mode; Postgres on CPUs {}, pgbench on {}",
         opts.jobs,
         db.pool_size,
         args.string("pg-cpus").unwrap_or_else(|| "all".into()),
@@ -660,20 +678,40 @@ async fn pgbench(args: &Args) {
     };
     let scripts = list("scripts", "select,tpcb");
     let modes = list("modes", "simple,prepared");
-    let mut runs: Vec<(&str, Vec<&str>, u32)> = Vec::new();
+    // Documents an app stores: half of the transactions one INSERT, half two in a transaction,
+    // of 16 or 60 KiB each (both held whole by the router: above what passes without a share,
+    // below what streams). The value is a pgbench variable: a literal in the simple protocol, a
+    // parameter of a Bind in the extended one.
+    let script_dir = out.join("scripts");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::write(script_dir.join("single.sql"), "INSERT INTO bench_docs (body) VALUES (:body);\n").unwrap();
+    std::fs::write(
+        script_dir.join("pair.sql"),
+        "BEGIN;\nINSERT INTO bench_docs (body) VALUES (:body);\nINSERT INTO bench_docs (body) VALUES (:body);\nEND;\n",
+    )
+    .unwrap();
+    let body = |kib: usize| format!("body='{}'", "x".repeat((kib << 10) - 2));
+    let inserts = ["-f", "/scripts/single.sql@1", "-f", "/scripts/pair.sql@1", "-D"].map(String::from);
+    let workloads: [(&str, Vec<String>); 4] = [
+        ("select", vec!["-S".into()]),
+        ("tpcb", vec![]),
+        ("insert16", inserts.iter().cloned().chain([body(16)]).collect()),
+        ("insert60", inserts.iter().cloned().chain([body(60)]).collect()),
+    ];
+    let mut runs: Vec<(&str, Vec<String>, u32)> = Vec::new();
     for &c in &clients {
-        for (script, flags) in [("select", vec!["-S"]), ("tpcb", vec![])] {
+        for (script, flags) in &workloads {
             for mode in ["simple", "prepared"] {
                 if scripts.iter().any(|s| s == script) && modes.iter().any(|m| m == mode) {
                     let mut extra = flags.clone();
-                    extra.extend(["-M", mode]);
-                    runs.push((script, extra, c));
+                    extra.extend(["-M".into(), mode.into()]);
+                    runs.push((*script, extra, c));
                 }
             }
         }
     }
     if args.get("connect", 1u32) == 1 {
-        runs.push(("connect", vec!["-S", "-C", "-M", "simple"], 10));
+        runs.push(("connect", ["-S", "-C", "-M", "simple"].map(String::from).to_vec(), 10));
     }
     // `--pgbouncer PATH`: PgBouncer as a third target, transaction mode, the same pool size.
     let bouncer = match args.string("pgbouncer") {
@@ -682,9 +720,13 @@ async fn pgbench(args: &Args) {
     };
     let profile = args.string("profile").map(PathBuf::from);
     for (script, extra, c) in &runs {
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let extra = &extra;
         let mode = extra.iter().skip_while(|a| **a != "-M").nth(1).copied().unwrap_or("simple");
         let label = format!("{script}-{mode}-{c}");
-        let jobs = if *script == "tpcb" && mode == "prepared" { *c } else { opts.jobs.min(*c) };
+        // pgbench's PQprepare blocks its thread while a connection waits for the pool: one
+        // thread per client for scripts with more than one statement or a transaction.
+        let jobs = if *script != "select" && mode == "prepared" { *c } else { opts.jobs.min(*c) };
         if with_direct {
             let d = run_pgbench(&out, &format!("direct-{label}"), &direct, extra, seconds, *c, jobs, &opts).await;
             print_bench("direct", script, mode, *c, &d);

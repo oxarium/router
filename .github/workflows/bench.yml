@@ -90,21 +90,9 @@ jobs:
               echo "## $side ($([ "$side" = base ] && echo "$BASE" || echo "$HEAD_SHA")), round $round" | tee -a bench.txt
               target/release/devstack pgbench --router-bin "out/$side/oxarium-router" --out "bench/out/$side-$round" \
                 --seconds 10 --clients 10,60,600 --pool-size 15 --direct "$direct" "${bouncer[@]}" \
+                --scripts select,tpcb,insert16,insert60 \
                 | sed "s/^bench router /bench $side /; s/^bench direct /bench direct /" | tee -a bench.txt
               target/release/devstack idle --router-bin "out/$side/oxarium-router" --clients 5000 --databases 100 | tee -a bench.txt
-            done
-          done
-      - name: Pool size, Postgres on 2 CPUs (the head)
-        run: |
-          set -euo pipefail
-          ulimit -n 65536
-          export UID_GID="$(id -u):$(id -g)"
-          # Postgres on CPUs 0-1, pgbench and the router on 2-3.
-          for round in 1 2 3; do
-            for size in 5 15 30; do
-              taskset -c 2,3 target/release/devstack pgbench --router-bin out/head/oxarium-router --out "bench/out/pool-$size-$round" \
-                --seconds 10 --clients 60,600 --pool-size "$size" --direct 0 --jobs 2 --pg-cpus 0,1 --bench-cpus 2,3 \
-                | sed "s/^bench router /bench pool-$size /" | grep '^bench' | grep -v ' connect ' | tee -a bench.txt
             done
           done
       - name: Where the router's CPU goes (the head, 60 clients, select-only, prepared)
@@ -117,7 +105,7 @@ jobs:
             --seconds 10 --clients 60 --scripts select --modes prepared --connect 0 --direct 0 --pool-size 15 \
             --profile bench/profile | tee -a profile.txt
           perf report -i bench/profile/perf.data --stdio --no-children -g none --sort symbol --percent-limit 0.2 2>/dev/null \
-            | grep -v '^#' | grep -v '^$' | head -60 | tee -a profile.txt
+            | grep -v -e '^#' -e '^$' | sed -n 1,60p | tee -a profile.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
