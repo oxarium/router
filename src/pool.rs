@@ -254,6 +254,34 @@ pub fn session_cap(pool_size: usize) -> usize {
 }
 
 impl PoolState {
+    /// The idle connection of `role` used last. Those that turn out to be of an earlier upstream
+    /// or closed go to `dead` (dropped by the caller, outside the lock).
+    fn take_idle(&mut self, role: &Arc<str>, now: Instant, dead: &mut Vec<Conn>) -> Option<Conn> {
+        while let Some(i) = self.idle.iter().rposition(|c| c.role == *role) {
+            let c = self.idle.swap_remove(i);
+            // A connection used within the last second is assumed alive; older ones are checked
+            // (one non-blocking read).
+            if c.upstream_gen == self.upstream_gen
+                && (now.saturating_duration_since(c.last_used) < LIVENESS_CHECK_AFTER || c.is_alive())
+            {
+                return Some(c);
+            }
+            self.total -= 1;
+            dead.push(c);
+        }
+        None
+    }
+
+    /// The first waiter that still waits, taken out of the queue.
+    fn next_waiter(&mut self) -> Option<Waiter> {
+        while let Some(w) = self.waiters.pop_front() {
+            if !w.tx.is_closed() {
+                return Some(w);
+            }
+        }
+        None
+    }
+
     /// Hands free slots to waiters.
     fn grant_slots(&mut self) {
         while self.total < self.size {
@@ -383,6 +411,9 @@ impl Drop for SlotGuard<'_> {
 pub struct DbPool {
     pub db_ref: Arc<str>,
     route: RwLock<Arc<DbRoute>>,
+    /// What every transaction asks of the route ([`SERVABLE`], [`TRAFFIC`]): a load, where the
+    /// lock and the count of the route itself go from CPU to CPU.
+    asks: AtomicU8,
     state: Mutex<PoolState>,
     welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
@@ -406,6 +437,16 @@ fn servable(status: DbStatus) -> bool {
     matches!(status, DbStatus::Ready | DbStatus::Sleeping | DbStatus::Failed)
 }
 
+/// A server connection may be used or opened.
+const SERVABLE: u8 = 1;
+/// The route has traffic rules.
+const TRAFFIC: u8 = 2;
+
+fn asks(route: &DbRoute) -> u8 {
+    let servable = servable(route.status) && route.upstream.is_some();
+    u8::from(servable) * SERVABLE | u8::from(route.traffic.is_some()) * TRAFFIC
+}
+
 impl DbPool {
     fn new(route: Arc<DbRoute>) -> Self {
         let platform = PlatformShare::new(route.platform_size);
@@ -420,6 +461,7 @@ impl DbPool {
                 closed: false,
                 session_held: 0,
             }),
+            asks: AtomicU8::new(asks(&route)),
             route: RwLock::new(route),
             welcome: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -436,6 +478,14 @@ impl DbPool {
 
     pub fn route(&self) -> Arc<DbRoute> {
         self.route.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The traffic rules, if there are any.
+    pub fn traffic(&self) -> Option<Arc<crate::traffic::Rules>> {
+        if self.asks.load(Ordering::Acquire) & TRAFFIC == 0 {
+            return None;
+        }
+        self.route().traffic.clone()
     }
 
     pub fn max_clients(&self) -> usize {
@@ -528,7 +578,12 @@ impl DbPool {
 
     /// Applies a new route for this database.
     fn update_route(&self, new: Arc<DbRoute>) {
-        let old = std::mem::replace(&mut *self.route.write().unwrap_or_else(|p| p.into_inner()), new.clone());
+        let old = {
+            let mut route = self.route.write().unwrap_or_else(|p| p.into_inner());
+            // Under the lock: two updates cannot leave the one's route with the other's answers.
+            self.asks.store(asks(&new), Ordering::Release);
+            std::mem::replace(&mut *route, new.clone())
+        };
         let key = |r: &DbRoute| r.upstream.as_ref().map(|u| (u.instance_id.clone(), u.addr));
         let upstream_changed = key(&old) != key(&new);
         let mut closing = Vec::new();
@@ -583,10 +638,30 @@ impl DbPool {
 
     // ---- acquire / release ---------------------------------------------------
 
-    /// Takes a server connection for `role`.
+    /// Takes a server connection for `role` that is idle at this moment, without a future to
+    /// wait in. `None`: [`DbPool::acquire`] opens one, waits, or says why there is none.
+    pub fn try_acquire(&self, role: &Arc<str>, now: Instant) -> Option<Conn> {
+        if !self.is_servable() {
+            return None;
+        }
+        let mut dead = Vec::new();
+        let mut st = self.lock();
+        let found = if st.closed { None } else { st.take_idle(role, now, &mut dead) };
+        drop(st);
+        drop(dead);
+        found
+    }
+
+    /// Takes a server connection for `role`. What is rare (opening one, a database that is
+    /// moving) waits in a box of its own: this future is made for every transaction that finds
+    /// the pool empty, and it stays small.
     pub async fn acquire(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
-        let deadline = tokio::time::Instant::now() + router.config.queue_timeout;
-        self.wait_servable(router).await?;
+        let mut now = tokio::time::Instant::now();
+        let deadline = now + router.config.queue_timeout;
+        if !self.is_servable() {
+            Box::pin(self.wait_servable(router)).await?;
+            now = tokio::time::Instant::now();
+        }
         loop {
             let mut dead = Vec::new();
             let step = {
@@ -594,21 +669,7 @@ impl DbPool {
                 if st.closed {
                     return Err(AcquireError::Gone);
                 }
-                let mut found = None;
-                while let Some(i) = st.idle.iter().rposition(|c| c.role == *role) {
-                    let c = st.idle.swap_remove(i);
-                    // A connection used within the last second is assumed
-                    // alive; older ones are checked (one non-blocking read).
-                    if c.upstream_gen == st.upstream_gen
-                        && (c.last_used.elapsed() < LIVENESS_CHECK_AFTER || c.is_alive())
-                    {
-                        found = Some(c);
-                        break;
-                    }
-                    st.total -= 1;
-                    dead.push(c);
-                }
-                if let Some(c) = found {
+                if let Some(c) = st.take_idle(role, now.into_std(), &mut dead) {
                     Step::Got(c)
                 } else if st.total < st.size {
                     st.total += 1;
@@ -631,18 +692,18 @@ impl DbPool {
                     if let Some(c) = evict {
                         tokio::spawn(c.terminate());
                     }
-                    return self.open_counted(router, role).await;
+                    return Box::pin(self.open_counted(router, role)).await;
                 }
                 Step::Wait(mut waiting) => match tokio::time::timeout_at(deadline, &mut waiting.rx).await {
                     Ok(Ok(Grant::Conn(c))) => return Ok(c),
-                    Ok(Ok(Grant::Slot)) => return self.open_counted(router, role).await,
-                    Ok(Err(_)) => continue,
+                    Ok(Ok(Grant::Slot)) => return Box::pin(self.open_counted(router, role)).await,
+                    Ok(Err(_)) => now = tokio::time::Instant::now(),
                     Err(_) => {
                         // A grant sent just as the time ran out is used, not given back.
                         waiting.rx.close();
                         return match waiting.rx.try_recv() {
                             Ok(Grant::Conn(c)) => Ok(c),
-                            Ok(Grant::Slot) => self.open_counted(router, role).await,
+                            Ok(Grant::Slot) => Box::pin(self.open_counted(router, role)).await,
                             Err(_) => Err(AcquireError::QueueTimeout),
                         };
                     }
@@ -720,7 +781,12 @@ impl DbPool {
     }
 
     /// Returns a connection. `reusable`: its state is known to be clean.
-    pub fn release(&self, mut conn: Conn, reusable: bool) {
+    pub fn release(&self, conn: Conn, reusable: bool) {
+        self.release_at(conn, reusable, Instant::now());
+    }
+
+    /// [`Self::release`], with the time at which it was used last.
+    pub fn release_at(&self, mut conn: Conn, reusable: bool, now: Instant) {
         if conn.platform {
             // Session mode, held for the client's whole connection: closed
             // rather than pooled, so no state carries over.
@@ -729,49 +795,41 @@ impl DbPool {
             return;
         }
         conn.shrink();
-        conn.last_used = Instant::now();
-        let mut to_close = None;
+        conn.last_used = now;
         let was_session = std::mem::take(&mut conn.session);
         if was_session {
             self.give_back_session_slot();
         }
-        {
-            let mut st = self.lock();
-            if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
-                st.total -= 1;
-                to_close = Some(conn);
-                st.grant_slots();
-            } else {
-                let mut conn = Some(conn);
-                while let Some(w) = st.waiters.pop_front() {
-                    if w.tx.is_closed() {
-                        continue;
-                    }
-                    let Some(c) = conn.take() else { break };
-                    if w.role == c.role {
-                        match w.tx.send(Grant::Conn(c)) {
-                            Ok(()) => break,
-                            Err(Grant::Conn(c)) => conn = Some(c),
-                            Err(Grant::Slot) => {}
-                        }
-                    } else {
-                        // The waiter needs another role: close this one and
-                        // give it the slot.
-                        if w.tx.send(Grant::Slot).is_ok() {
-                            to_close = Some(c);
-                            break;
-                        }
-                        conn = Some(c);
-                    }
+        // To the first waiter that still waits, else to the idle ones. The waiter is woken after the
+        // lock is given back: waking a task can take a system call, and every transaction of the
+        // database takes this lock. The connection stays counted in `total` meanwhile; each round
+        // looks at the pool anew.
+        loop {
+            let waiter = {
+                let mut st = self.lock();
+                if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
+                    st.total -= 1;
+                    st.grant_slots();
+                    break;
                 }
-                if let Some(c) = conn {
-                    st.idle.push(c);
+                let Some(w) = st.next_waiter() else {
+                    st.idle.push(conn);
+                    return;
+                };
+                w
+            };
+            if waiter.role == conn.role {
+                match waiter.tx.send(Grant::Conn(conn)) {
+                    Ok(()) | Err(Grant::Slot) => return,
+                    // It left just now.
+                    Err(Grant::Conn(c)) => conn = c,
                 }
+            } else if waiter.tx.send(Grant::Slot).is_ok() {
+                // The waiter needs another role: this one is closed, and it has the slot.
+                break;
             }
         }
-        if let Some(c) = to_close {
-            tokio::spawn(c.terminate());
-        }
+        tokio::spawn(conn.terminate());
     }
 
     /// Closes idle connections unused for `max_idle`. Returns how many.
@@ -837,10 +895,14 @@ impl DbPool {
         Ok(conn)
     }
 
+    /// Whether a server connection may be used or opened now.
+    fn is_servable(&self) -> bool {
+        self.asks.load(Ordering::Acquire) & SERVABLE != 0
+    }
+
     /// Waits while the database is restoring, moving or has no upstream.
     async fn wait_servable(&self, router: &Router) -> Result<(), AcquireError> {
-        let route = self.route();
-        if servable(route.status) && route.upstream.is_some() {
+        if self.is_servable() {
             return Ok(());
         }
         let deadline = tokio::time::Instant::now() + router.config.hold_timeout;

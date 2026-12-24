@@ -709,22 +709,28 @@ enum Ended {
     Error,
 }
 
-/// A server connection, or [`AcquireError::Killed`] if the session was killed meanwhile (a
-/// session waiting for a server is not polled otherwise). One level of `Result`, as before: the
-/// value of the `match` over it lives across the awaits in its arms, in every idle session.
-async fn until_killed(
+/// Waits for a server connection, or [`AcquireError::Killed`] if the session is killed meanwhile
+/// (a waiting session is not polled otherwise). One level of `Result`: the value of the `match`
+/// over it lives across the awaits in its arms, in every idle session.
+async fn wait_for_server(
+    router: &Router,
+    pool: &DbPool,
+    role: &Arc<str>,
     ctl: &SessionCtl,
-    work: impl std::future::Future<Output = Result<Conn, AcquireError>>,
 ) -> Result<Conn, AcquireError> {
-    let kill = std::future::poll_fn(|cx| match ctl.poll_killed(cx) {
-        Some(reason) => std::task::Poll::Ready(reason),
-        None => std::task::Poll::Pending,
-    });
-    tokio::select! {
-        biased;
-        reason = kill => Err(AcquireError::Killed(reason)),
-        done = work => done,
-    }
+    let mut waiting = Box::pin(pool.acquire(router, role));
+    std::future::poll_fn(|cx| {
+        // The connection first: a kill that came with it ends the session at its next step, with
+        // the connection given back as clean as it is.
+        if let std::task::Poll::Ready(got) = waiting.as_mut().poll(cx) {
+            return std::task::Poll::Ready(got);
+        }
+        match ctl.poll_killed(cx) {
+            Some(reason) => std::task::Poll::Ready(Err(AcquireError::Killed(reason))),
+            None => std::task::Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Ends a killed session. Under memory pressure without a last word: what it holds goes at once,
@@ -748,45 +754,51 @@ async fn run<C: ClientIo>(
 ) -> Ended {
     loop {
         let event = std::future::poll_fn(|cx| pump.poll_run(cx)).await;
-        let asked = std::time::Instant::now();
+        let now = std::time::Instant::now();
         if pump.written > 0 {
             pool.stats.bytes_to_client.fetch_add(std::mem::take(&mut pump.written), Ordering::Relaxed);
         }
         match event {
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => continue,
-            Ok(Event::NeedServer) => match Box::pin(until_killed(ctl, pool.acquire(router, role))).await {
-                Err(AcquireError::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
-                Ok(mut conn) => {
-                    let now = std::time::Instant::now();
-                    pool.stats.queue_wait.record(now.saturating_duration_since(asked));
-                    pump.attached_at = Some(now);
-                    if let Some(sql) = params::sync_statement(&pump.cs.wanted, &conn.state.params) {
-                        frontend::put_query(&mut conn.state.wbuf, &sql);
-                        ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
-                        cancel.attach(conn.cancel.clone());
-                        pump.attach(conn);
-                        pump.tracker.push_internal(true);
-                    } else {
-                        ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
-                        cancel.attach(conn.cancel.clone());
-                        pump.attach(conn);
+            Ok(Event::NeedServer) => {
+                // An idle connection is taken at once; only a session that has to wait makes a future.
+                let got = match pool.try_acquire(role, now) {
+                    Some(conn) => Ok((conn, now)),
+                    None => wait_for_server(router, pool, role, ctl).await.map(|c| (c, std::time::Instant::now())),
+                };
+                match got {
+                    Err(AcquireError::Killed(reason)) => return Box::pin(killed(pump, reason)).await,
+                    Ok((mut conn, at)) => {
+                        pool.stats.queue_wait.record(at.saturating_duration_since(now));
+                        pump.attached_at = Some(at);
+                        if let Some(sql) = params::sync_statement(&pump.cs.wanted, &conn.state.params) {
+                            frontend::put_query(&mut conn.state.wbuf, &sql);
+                            ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
+                            cancel.attach(conn.cancel.clone());
+                            pump.attach(conn);
+                            pump.tracker.push_internal(true);
+                        } else {
+                            ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
+                            cancel.attach(conn.cancel.clone());
+                            pump.attach(conn);
+                        }
+                        if let Some(s) = pump.server.as_mut() {
+                            s.state.statements.new_batch();
+                        }
                     }
-                    if let Some(s) = pump.server.as_mut() {
-                        s.state.statements.new_batch();
+                    Err(e) => {
+                        pool.stats.error();
+                        let (code, message) = acquire_error(&e);
+                        fatal(&mut pump.client, &mut pump.cout, &code, &message).await;
+                        return Ended::Error;
                     }
                 }
-                Err(e) => {
-                    pool.stats.error();
-                    let (code, message) = acquire_error(&e);
-                    fatal(&mut pump.client, &mut pump.cout, &code, &message).await;
-                    return Ended::Error;
-                }
-            },
+            }
             Ok(Event::Release) => {
                 let Some(conn) = pump.detach() else { continue };
                 pump.traffic = None;
                 if let Some(at) = pump.attached_at.take() {
-                    pool.stats.transactions.record(at.elapsed());
+                    pool.stats.transactions.record(now.saturating_duration_since(at));
                 }
                 ctl.attached_gen.store(0, Ordering::Release);
                 let target = cancel.detach();
@@ -796,7 +808,7 @@ async fn run<C: ClientIo>(
                 };
                 let mut conn = conn;
                 let clean = quiet && (!conn.state.session_dirty || Box::pin(reset_session(&mut conn)).await);
-                pool.release(conn, clean);
+                pool.release_at(conn, clean, now);
             }
             Ok(Event::NeedBudget(bytes)) => {
                 match Box::pin(router.budget.take(
@@ -961,7 +973,7 @@ fn out_of_budget(pool: &DbPool, bytes: usize) {
 /// when over budget in `warn` mode).
 fn traffic_refused<C: ClientIo>(pool: &DbPool, pump: &mut Pump<C>) -> bool {
     use crate::traffic::{self, Verdict};
-    let Some(rules) = pool.route().traffic.clone() else { return false };
+    let Some(rules) = pool.traffic() else { return false };
     let Ok(Some(h)) = proto::read_header(&pump.cin, usize::MAX) else { return false };
     let total = h.total_len();
     let end = pump.cin.len().min(total);
