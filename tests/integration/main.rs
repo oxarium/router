@@ -94,6 +94,11 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
     ]
 }
 
+/// Measurements too long for every push, run with `--ignored` (bench.yml).
+fn ignored_tests() -> Vec<(&'static str, TestFn)> {
+    tests![robustness::replacement_table]
+}
+
 fn main() -> ExitCode {
     oxarium_router_testkit::init_crypto();
     if let Ok(level) = std::env::var("OXARIUM_TEST_LOG") {
@@ -101,7 +106,8 @@ fn main() -> ExitCode {
         tracing_subscriber::fmt().with_max_level(level).with_test_writer().init();
     }
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let tests: Vec<_> = all_tests()
+    let ignored = std::env::args().any(|a| a == "--ignored");
+    let tests: Vec<_> = if ignored { ignored_tests() } else { all_tests() }
         .into_iter()
         .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
         .collect();

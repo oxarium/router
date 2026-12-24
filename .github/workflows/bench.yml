@@ -136,6 +136,21 @@ jobs:
           path: bench.txt
           retention-days: 14
 
+  # A router replaced under pools that pause and loops that do not (tests/integration, ignored on
+  # every push): transactions cut must be 0; the rest is the table.
+  replacement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The replacement table
+        run: |
+          ulimit -n 65536
+          cargo test --locked --test integration -- --ignored
+
   idle:
     needs: build
     runs-on: ubuntu-24.04

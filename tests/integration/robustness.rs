@@ -517,6 +517,27 @@ pub async fn stopping_cuts_no_transaction(env: Arc<Env>) -> TestResult {
     Ok(())
 }
 
+/// A router replaced under 60 clients in constant use cuts no transaction (grace 2 s; the short
+/// row of [`replacement_table`], on every push).
+pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult {
+    fn busy(_: usize, _: u64) -> u64 {
+        0
+    }
+    replace(&env, &[("busy", 60, busy)], Timing { grace_ms: 2000, before: 1500, warm: 500, after: 1000 }).await
+}
+
+/// How long the old router's grace is, and how long the clients run before (the first `warm` ms of
+/// it not counted: they log in) and after the replacement (ms).
+struct Timing {
+    grace_ms: u64,
+    before: u64,
+    warm: u64,
+    after: u64,
+}
+
+/// Name, clients, the pause after a transaction in ms (client, random).
+type Load = (&'static str, usize, fn(usize, u64) -> u64);
+
 /// What clients' pools see when a router is replaced (a new one beside the old, then the old one
 /// stops, grace 6 s): transactions cut (an error after BEGIN; must be 0), errors at BEGIN (the
 /// connection had ended: what the application sees), and rate / p50 / p99 of a transaction before,
@@ -524,7 +545,7 @@ pub async fn stopping_cuts_no_transaction(env: Arc<Env>) -> TestResult {
 /// whether its connection still lives only when it was idle for a second, and reconnects when it
 /// finds it ended. Loads: busy loops of 60 and 600; 60 that pause 50–500 ms after each transaction;
 /// 60 of which a third pause 1.2–2 s and the rest 50–500 ms.
-pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult {
+pub async fn replacement_table(env: Arc<Env>) -> TestResult {
     fn busy(_: usize, _: u64) -> u64 {
         0
     }
@@ -534,16 +555,20 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
     fn mixed(i: usize, r: u64) -> u64 {
         if i.is_multiple_of(3) { 1200 + r % 801 } else { 50 + r % 451 }
     }
-    /// Name, clients, the pause after a transaction in ms (client, random).
-    type Load = (&'static str, usize, fn(usize, u64) -> u64);
     let loads: [Load; 4] =
         [("busy", 60, busy), ("busy", 600, busy), ("pause 50-500 ms", 60, short), ("a third pause > 1 s", 60, mixed)];
+    replace(&env, &loads, Timing { grace_ms: 6000, before: 3000, warm: 1000, after: 2000 }).await
+}
+
+/// Runs each load through a replacement and prints its line; fails when one cuts a transaction.
+async fn replace(env: &Arc<Env>, loads: &[Load], timing: Timing) -> TestResult {
     // Every load runs, also when one cuts (the numbers are the point).
     let mut failed = Vec::new();
-    for (name, clients, pause) in loads {
+    let grace = timing.grace_ms.to_string();
+    for &(name, clients, pause) in loads {
         let (db, pw) = env.database(20);
         env.cp.add(db.clone());
-        let old = env.router(&[("OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", "6000")]).await?;
+        let old = env.router(&[("OXARIUM_ROUTER_SHUTDOWN_GRACE_MS", grace.as_str())]).await?;
         let addr = old.pg.to_string();
         let tag = format!("replace-{}", db.db_ref);
         let config = old.config(&user("app", &db), &pw["app"]);
@@ -609,13 +634,13 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
                 (done, cut, between, took)
             }));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(timing.before)).await;
         // The new router beside the old one (SO_REUSEPORT), then the old one stops.
         let new = env.router(&[("OXARIUM_ROUTER_PG_LISTEN", addr.as_str())]).await?;
         let replaced_at = Instant::now();
         oxarium_router::shutdown(&old.router).await;
         let replaced_in = replaced_at.elapsed();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(timing.after)).await;
         let ended = t0.elapsed().as_micros() as u64;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let (mut done, mut cut, mut between, mut took) = (0, 0, 0, Vec::new());
@@ -629,8 +654,8 @@ pub async fn replacing_a_router_cuts_no_transaction(env: Arc<Env>) -> TestResult
         let from = replaced_at.duration_since(t0).as_micros() as u64;
         let to = from + replaced_in.as_micros() as u64;
         let mut phases = String::new();
-        // "before" leaves out the first second (the clients log in).
-        for (phase, a, b) in [("before", 1_000_000, from), ("during", from, to), ("after", to, ended)] {
+        // "before" leaves out the first `warm` ms (the clients log in).
+        for (phase, a, b) in [("before", timing.warm * 1000, from), ("during", from, to), ("after", to, ended)] {
             let mut l: Vec<u64> = took.iter().filter(|(s, _)| (a..b).contains(s)).map(|(_, l)| *l).collect();
             l.sort_unstable();
             let p = |q: f64| l.get(((l.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or(0);
