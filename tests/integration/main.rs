@@ -73,6 +73,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         memory::one_address_gets_half_then_a_quarter_of_what_is_free,
         memory::a_held_message_needs_progress_and_nobody_waits_for_ever,
         memory::statement_names_are_cut_where_postgres_cuts_them,
+        memory::a_full_statement_share_ends_the_one_that_asks_without_stopping_the_pool,
+        memory::large_inserts_of_600_clients_never_stop_the_pool,
         control::trusted_console,
         control::relay_tunnel,
         control::refused_client_certificates,

@@ -69,8 +69,10 @@ pub const STREAM_THRESHOLD: usize = 64 * 1024;
 /// router's own answers stop the client here. A server connection is released only once what
 /// waits for the client is below it.
 pub const FREE: usize = 8 << 10;
-/// Statement definitions take budget in pieces of this size.
-pub const STATEMENT_CHUNK: usize = 16 << 10;
+/// A client's statement names take budget in pieces of this size. Small: a name costs about a
+/// hundred bytes, and one piece per client of 600 clients of one database must fit in the
+/// database's share (16 KiB pieces were 9.6 MiB of its 8 MiB at the default limit).
+pub const STATEMENT_CHUNK: usize = 2 << 10;
 /// The portal and statement names of a `Bind` are found within this much of its body
 /// (Postgres keeps 63 bytes of each).
 const MAX_BIND_NAMES: usize = FREE;
@@ -490,6 +492,7 @@ impl<C: ClientIo> Pump<C> {
     /// this much of what stays first.
     fn definition(
         store: Option<&DefinitionStore>,
+        server: bool,
         spare: &mut Option<Share>,
         cs: &ClientState,
         skipping: bool,
@@ -512,7 +515,7 @@ impl<C: ClientIo> Pump<C> {
         let bytes = StmtDef::cost(p.query, p.param_types);
         let share = match spare.take() {
             Some(share) if share.bytes() >= bytes => share,
-            _ => match store.budget.try_take(bytes, None, &store.database) {
+            _ => match store.budget.try_take(bytes, None, &store.database, server) {
                 Some(share) => share,
                 None => return Ok(Err(bytes)),
             },
@@ -726,6 +729,7 @@ impl<C: ClientIo> Pump<C> {
             }
             let def = match Self::definition(
                 self.definitions.as_deref(),
+                self.server.is_some(),
                 &mut self.definition_share,
                 &self.cs,
                 self.tracker.skipping(),

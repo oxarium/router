@@ -26,8 +26,7 @@ pub struct Router {
     pub pools: Pools,
     /// Memory for what passes: messages held whole (crate::budget).
     pub budget: Arc<Budget>,
-    /// Memory for what stays: statement definitions and their names; a database gets a
-    /// quarter.
+    /// Memory for what stays: statement definitions and their names; a database gets half.
     pub stays: Arc<Budget>,
     /// Client connections (authenticated or not).
     pub connections: AtomicUsize,
@@ -57,7 +56,7 @@ impl Router {
             cancels: Arc::new(CancelRegistry::default()),
             pools: Pools::default(),
             budget: Budget::new(config.buffer_budget_bytes),
-            stays: Budget::with_database_share(config.statement_budget_bytes, config.statement_budget_bytes / 4),
+            stays: Budget::without_reserve(config.statement_budget_bytes),
             connections: AtomicUsize::new(0),
             pressure: crate::pressure::Pressure::default(),
             connections_by_source: Mutex::new(HashMap::new()),

@@ -111,15 +111,15 @@ pub async fn a_held_message_needs_progress_and_nobody_waits_for_ever(env: Arc<En
     let h =
         env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "67108864"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "500")]).await?;
     let (keys, login) = (app_keys(&db)?, user("app", &db));
-    // One address announces two Parses of the largest held (2 MiB), its whole share alone (half
-    // of 8 MiB), and sends nothing more.
+    // One address announces a Parse of the largest held (2 MiB) and one of 1 MiB, all it may hold
+    // without a server connection (three quarters of its half of 8 MiB), and sends nothing more.
     let mut a = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a"))?;
     pgraw::login(&mut a, &login, &keys).await?;
     a.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a"))?;
     let announced = Instant::now();
     let mut a2 = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect a2"))?;
     pgraw::login(&mut a2, &user("app", &other), &app_keys(&other)?).await?;
-    a2.write_all(&pgraw::announce(b'P', 2 * MIB - 16)).await.map_err(err("announce a2"))?;
+    a2.write_all(&pgraw::announce(b'P', MIB - 16)).await.map_err(err("announce a2"))?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     // A third large message of the address waits 500 ms for a share, then 53200.
     let mut b = pgraw::connect_from(from(1), h.pg).await.map_err(err("connect b"))?;
@@ -179,6 +179,143 @@ pub async fn statement_names_are_cut_where_postgres_cuts_them(env: Arc<Env>) -> 
         let other = pgraw::until_ready(&mut s, Duration::from_secs(5)).await?;
         ensure(other.as_deref() == Some("26000"), format!("{what}: a name different within 63 bytes: {other:?}"))?;
     }
+    h.stop().await;
+    Ok(())
+}
+
+/// A session that holds a server connection does not wait for budget for statement names or
+/// definitions: the pool's other clients would wait for that connection meanwhile (a database's
+/// share full of names stopped 600 prepared pgbench clients for the queue timeout). It ends at
+/// once, and the next client gets the connection.
+pub async fn a_full_statement_share_ends_the_one_that_asks_without_stopping_the_pool(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(1);
+    env.cp.add(db.clone());
+    // What stays: 16 KiB, 4 KiB of it for one database; names take it 2 KiB at a time.
+    let h = env
+        .router(&[("OXARIUM_ROUTER_STATEMENT_BUDGET_BYTES", "16384"), ("OXARIUM_ROUTER_QUEUE_TIMEOUT_MS", "3000")])
+        .await?;
+    let connect = |last: u8| {
+        let (h, db, pw) = (h.pg, db.clone(), pw["app"].clone());
+        async move {
+            let s = pgraw::connect_from(from(last), h).await.map_err(err("connect"))?;
+            let mut c = tokio_postgres::Config::new();
+            c.user(user("app", &db)).password(pw).dbname("main");
+            let (client, conn) = c.connect_raw(s, NoTls).await.map_err(err("login"))?;
+            tokio::spawn(conn);
+            Ok::<_, String>(client)
+        }
+    };
+    // A keeps a definition of 1.5 KiB and its names' 2 KiB: most of the database's share.
+    let a = connect(1).await?;
+    let long = format!("SELECT 1 /* {} */", "x".repeat(1500));
+    let _kept = a.prepare(long.as_str()).await.map_err(err("a's statement"))?;
+    // B asks for names inside a transaction, holding the pool's only server connection.
+    let b = connect(2).await?;
+    b.batch_execute("BEGIN").await.map_err(err("begin"))?;
+    let asked = Instant::now();
+    let code = match b.prepare("SELECT 2").await {
+        Err(e) => sqlstate(&e),
+        Ok(_) => "prepared".to_owned(),
+    };
+    ensure(code == "53200", format!("names over the share: {code}"))?;
+    ensure(asked.elapsed() < Duration::from_secs(1), format!("refused after {:?}", asked.elapsed()))?;
+    // The connection B held serves the next client at once.
+    let c = connect(3).await?;
+    let started = Instant::now();
+    c.simple_query("SELECT 3").await.map_err(err("the next client"))?;
+    ensure(started.elapsed() < Duration::from_secs(1), format!("served after {:?}", started.elapsed()))?;
+    h.stop().await;
+    Ok(())
+}
+
+/// 600 clients of one address at 128 MiB, half of them single `INSERT`s of 60 KiB (held whole:
+/// below what streams), half transactions with two: the sessions that wait for a connection with
+/// their message in hand never stop those that hold one (fleet-protocol.md "The routers bound
+/// themselves"). Each first keeps 100 named statements, as drivers do (about 5 MiB of names for
+/// one database). Nobody is refused, nobody waits longer than the pool's queue explains.
+pub async fn large_inserts_of_600_clients_never_stop_the_pool(env: Arc<Env>) -> TestResult {
+    const CLIENTS: usize = 600;
+    const ROUNDS: usize = 3;
+    const NAMES: usize = 100;
+    let (db, pw) = env.database(15);
+    env.cp.add(db.clone());
+    let h = env.router(&[("OXARIUM_ROUTER_MEMORY_BYTES", "134217728")]).await?;
+    let (pg, password) = (h.pg, pw["app"].clone());
+    let login = user("app", &db);
+    let mut clients = Vec::with_capacity(CLIENTS);
+    for batch in 0..CLIENTS / 50 {
+        let logins: Vec<_> = (0..50)
+            .map(|_| {
+                let (login, password) = (login.clone(), password.clone());
+                tokio::spawn(async move {
+                    let s = pgraw::connect_from(from(1), pg).await.map_err(err("connect"))?;
+                    let mut c = tokio_postgres::Config::new();
+                    c.user(login).password(password).dbname("main");
+                    let (client, conn) =
+                        c.connect_raw(s, NoTls).await.map_err(|e| format!("login: {}", sqlstate(&e)))?;
+                    tokio::spawn(conn);
+                    Ok::<_, String>(client)
+                })
+            })
+            .collect();
+        for c in logins {
+            clients.push(c.await.map_err(err("login task"))?.map_err(|e| format!("batch {batch}: {e}"))?);
+        }
+    }
+    let started = Instant::now();
+    let work: Vec<_> = clients
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            tokio::spawn(async move {
+                let body = format!("doc-{i}-{}", "x".repeat(60 << 10));
+                let mut names = Vec::with_capacity(NAMES);
+                for k in 0..NAMES {
+                    let s = c.prepare(&format!("SELECT $1::int + {k}")).await;
+                    names.push(s.map_err(|e| format!("client {i}, name {k}: {}", sqlstate(&e)))?);
+                }
+                let mut waits = Vec::with_capacity(ROUNDS);
+                for _ in 0..ROUNDS {
+                    let t = Instant::now();
+                    let done = if i % 2 == 0 {
+                        c.execute("INSERT INTO router_t (tag) VALUES ($1)", &[&body]).await.map(|_| ())
+                    } else {
+                        async {
+                            c.batch_execute("BEGIN").await?;
+                            c.execute("INSERT INTO router_t (tag) VALUES ($1)", &[&body]).await?;
+                            c.execute("INSERT INTO router_t (tag) VALUES ($1)", &[&body]).await?;
+                            c.batch_execute("COMMIT").await
+                        }
+                        .await
+                    };
+                    done.map_err(|e| format!("client {i}: {}", sqlstate(&e)))?;
+                    waits.push(t.elapsed());
+                }
+                let n: i32 = c.query_one(&names[i % NAMES], &[&1i32]).await.map_err(|e| sqlstate(&e))?.get(0);
+                if usize::try_from(n).ok() != Some(1 + i % NAMES) {
+                    return Err(format!("client {i}: a kept statement answered {n}"));
+                }
+                Ok::<_, String>(waits)
+            })
+        })
+        .collect();
+    let mut waits = Vec::with_capacity(CLIENTS * ROUNDS);
+    for w in work {
+        waits.extend(w.await.map_err(err("client task"))??);
+    }
+    let total = started.elapsed();
+    waits.sort();
+    let at = |q: f64| waits[((waits.len() - 1) as f64 * q) as usize];
+    eprintln!(
+        "{CLIENTS} clients, {ROUNDS} rounds of 60 KiB inserts in {total:?}: p50 {:?}, p99 {:?}, longest {:?}",
+        at(0.5),
+        at(0.99),
+        at(1.0)
+    );
+    // The queue timeout is 10 s: a stall waits for it, a queue of 600 for 15 connections does not.
+    ensure(at(1.0) < Duration::from_secs(5), format!("one waited {:?}", at(1.0)))?;
+    let c = h.connect(&login, &password).await.map_err(err("connect"))?;
+    c.batch_execute("DELETE FROM router_t WHERE tag LIKE 'doc-%'").await.map_err(err("clean up"))?;
     h.stop().await;
     Ok(())
 }

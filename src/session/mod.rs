@@ -798,7 +798,15 @@ async fn run<C: ClientIo>(
                 pool.release(conn, clean);
             }
             Ok(Event::NeedBudget(bytes)) => {
-                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                match Box::pin(router.budget.take(
+                    bytes,
+                    source,
+                    &pool.db_ref,
+                    pump.server.is_some(),
+                    router.config.queue_timeout,
+                ))
+                .await
+                {
                     Some(share) => pump.hold(share, bytes),
                     None => {
                         out_of_budget(pool, bytes);
@@ -808,7 +816,15 @@ async fn run<C: ClientIo>(
                 }
             }
             Ok(Event::NeedServerBudget(bytes)) => {
-                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                match Box::pin(router.budget.take(
+                    bytes,
+                    source,
+                    &pool.db_ref,
+                    pump.server.is_some(),
+                    router.config.queue_timeout,
+                ))
+                .await
+                {
                     Some(share) => pump.server_budget = Some(share),
                     None => {
                         out_of_budget(pool, bytes);
@@ -818,7 +834,15 @@ async fn run<C: ClientIo>(
                 }
             }
             Ok(Event::NeedDefinitionBudget(bytes)) => {
-                match Box::pin(router.stays.take(bytes, None, &pool.db_ref, router.config.queue_timeout)).await {
+                match Box::pin(router.stays.take(
+                    bytes,
+                    None,
+                    &pool.db_ref,
+                    pump.server.is_some(),
+                    stay_wait(router, pump),
+                ))
+                .await
+                {
                     Some(share) => pump.definition_share = Some(share),
                     None => {
                         out_of_budget(pool, bytes);
@@ -828,7 +852,15 @@ async fn run<C: ClientIo>(
                 }
             }
             Ok(Event::NeedWriteBudget(bytes)) => {
-                match Box::pin(router.budget.take(bytes, source, &pool.db_ref, router.config.queue_timeout)).await {
+                match Box::pin(router.budget.take(
+                    bytes,
+                    source,
+                    &pool.db_ref,
+                    pump.server.is_some(),
+                    router.config.queue_timeout,
+                ))
+                .await
+                {
                     Some(share) => pump.write_budget = Some(share),
                     None => {
                         out_of_budget(pool, bytes);
@@ -843,7 +875,8 @@ async fn run<C: ClientIo>(
                         pump::STATEMENT_CHUNK,
                         source,
                         &pool.db_ref,
-                        router.config.queue_timeout,
+                        pump.server.is_some(),
+                        stay_wait(router, pump),
                     ))
                     .await
                     {
@@ -907,6 +940,13 @@ async fn run<C: ClientIo>(
 }
 
 const OUT_OF_BUDGET: &str = "out of memory for large messages, retry shortly";
+/// How long a session waits for budget for what stays: not at all while it holds a server
+/// connection, which the pool's other clients wait for meanwhile (a database's share full of
+/// names must end the one that asks, not stop the pool for the queue timeout).
+fn stay_wait<C: ClientIo>(router: &Router, pump: &Pump<C>) -> Duration {
+    if pump.server.is_some() { Duration::ZERO } else { router.config.queue_timeout }
+}
+
 const OUT_OF_STATEMENTS: &str = "out of memory for prepared statements, close some (DEALLOCATE)";
 
 fn out_of_budget(pool: &DbPool, bytes: usize) {
