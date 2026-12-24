@@ -107,8 +107,11 @@ pub enum KillReason {
     /// (crate::pressure).
     Pressure = 7,
     /// The router stops: the session leaves at its first quiet moment (no transaction, nothing of
-    /// the client's unanswered or half read, no server connection held), with the same last word
-    /// as [`Self::Shutdown`]. Any other reason replaces it.
+    /// the client's unanswered or half read, no server connection held; for the Data API's
+    /// sessions, which keep theirs: nothing owed on it either). Its last word is
+    /// [`Self::Shutdown`]'s and says that nothing was running, and nothing the client sends after
+    /// it is passed on, so a client may send again elsewhere what it had not seen an answer to.
+    /// Any other reason replaces it.
     Leaving = 8,
 }
 
@@ -134,12 +137,17 @@ impl KillReason {
             Self::LoginRemoved => ("57P01", "terminating connection because the login was revoked"),
             Self::DatabaseRemoved => ("57P01", "terminating connection because the database was removed"),
             Self::UpstreamChanged => ("57P01", "terminating connection because the database moved; reconnect"),
-            Self::Shutdown | Self::Leaving => ("57P01", "terminating connection because the router is shutting down"),
+            Self::Shutdown => ("57P01", "terminating connection because the router is shutting down"),
+            Self::Leaving => ("57P01", LEAVING_MESSAGE),
             Self::PasswordRotated => ("57P01", "terminating connection because its password was rotated"),
             Self::Pressure => ("53200", "terminating connection because the server is short of memory"),
         }
     }
 }
+
+/// The last word of [`KillReason::Leaving`]: the shutdown's, and that nothing was running. A
+/// client that gets it before any answer to what it sent knows that none of it ran.
+pub const LEAVING_MESSAGE: &str = "terminating connection because the router is shutting down; nothing was running";
 
 /// Lets the router end a running session.
 #[derive(Debug, Default)]
@@ -629,10 +637,10 @@ impl DbPool {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     }
 
-    /// Up to `max` sessions in transaction mode that are not told to end yet, and have moved
-    /// nothing for `still` at least, are told to leave at their first quiet moment
-    /// ([`KillReason::Leaving`]); session mode goes on to the end of the grace. Returns how many
-    /// were told.
+    /// Up to `max` sessions in transaction mode or of the Data API that are not told to end yet,
+    /// and have moved nothing for `still` at least, are told to leave at their first quiet moment
+    /// ([`KillReason::Leaving`]); other sessions in session mode go on to the end of the grace.
+    /// Returns how many were told.
     fn leave_some(&self, max: usize, still: Duration) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
@@ -640,7 +648,8 @@ impl DbPool {
             if n == max {
                 break;
             }
-            if s.mode == PoolMode::Transaction && s.ctl.killed().is_none() && s.ctl.still() >= still {
+            let leaves = s.mode == PoolMode::Transaction || crate::routes::is_data_role(&s.role);
+            if leaves && s.ctl.killed().is_none() && s.ctl.still() >= still {
                 s.ctl.kill(KillReason::Leaving);
                 n += 1;
             }

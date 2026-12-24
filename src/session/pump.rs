@@ -238,6 +238,9 @@ pub struct Pump<C> {
     discard_left: usize,
     /// The pressure level the sockets were last set for.
     applied: crate::pressure::Level,
+    /// A Data API session: it keeps its server connection, and may leave with it attached when
+    /// nothing is owed on it and no transaction is open ([`KillReason::Leaving`]).
+    pub leave_attached: bool,
 }
 
 impl<C: ClientIo> Pump<C> {
@@ -282,6 +285,7 @@ impl<C: ClientIo> Pump<C> {
             discard_until_sync: false,
             discard_left: 0,
             applied: crate::pressure::Level::Calm,
+            leave_attached: false,
         }
     }
 
@@ -387,15 +391,26 @@ impl<C: ClientIo> Pump<C> {
         }
     }
 
-    /// Nothing of this session is in flight: no server connection, nothing of the client's
+    /// Nothing of this session is in flight: no server connection (or, for a Data API session,
+    /// one that owes nothing, holds nothing and has no transaction open), nothing of the client's
     /// unanswered or half read, nothing waiting to be written ([`KillReason::Leaving`]).
     fn quiet(&self) -> bool {
-        self.server.is_none()
-            && self.cin.is_empty()
+        let client_quiet = self.cin.is_empty()
             && self.cout.is_empty()
             && !self.client_flush_pending
             && self.c_stream_left == 0
-            && self.budget.is_none()
+            && self.budget.is_none();
+        let server_quiet = match &self.server {
+            None => true,
+            Some(s) => {
+                self.leave_attached
+                    && self.s_stream_left == 0
+                    && self.tracker.is_idle()
+                    && s.rbuf.is_empty()
+                    && s.state.wbuf.is_empty()
+            }
+        };
+        client_quiet && server_quiet
     }
 
     /// Whether `reason` ends the session now: a session told to leave goes when it is quiet.

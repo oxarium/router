@@ -746,6 +746,7 @@ async fn setup<C: ClientIo>(
 
     let mut pump =
         Pump::new(io, cin, cs, mode, router.config.max_message_bytes, router.config.max_held_message, ctl.clone());
+    pump.leave_attached = routes::is_data_role(&role);
     pump.definitions = Some(Box::new(pump::DefinitionStore {
         definitions: pool.definitions.clone(),
         budget: router.stays.clone(),
@@ -798,7 +799,39 @@ async fn killed<C: ClientIo>(pump: &mut Pump<C>, reason: KillReason) -> Ended {
         let (code, message) = reason.error();
         fatal(&mut pump.client, &mut pump.cout, code, message).await;
     }
+    if reason == KillReason::Leaving {
+        Box::pin(linger(pump)).await;
+    }
     Ended::Killed
+}
+
+/// How long a session that leaves waits for the client's close after its last word, and how much
+/// of what the client still sends it reads meanwhile (and throws away: nothing after the decision
+/// is passed on).
+const LEAVE_LINGER: Duration = Duration::from_millis(500);
+const LEAVE_DRAIN: usize = 64 << 10;
+
+/// After the last word of a session told to leave: the router closes its side and reads what the
+/// client sent meanwhile up to the client's close, within [`LEAVE_LINGER`] and [`LEAVE_DRAIN`].
+/// A close with unread bytes is a reset, and a reset can take the last word with it before the
+/// client read it; a client that wrote just as the router decided would then not know that its
+/// request did not run.
+async fn linger<C: ClientIo>(pump: &mut Pump<C>) {
+    let (client, sink) = (&mut pump.client, &mut pump.cin);
+    let _ = tokio::time::timeout(LEAVE_LINGER, async move {
+        let _ = client.shutdown().await;
+        let mut read = 0;
+        while read < LEAVE_DRAIN {
+            sink.clear();
+            sink.reserve(4096);
+            match client.read_buf(sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        sink.clear();
+    })
+    .await;
 }
 
 async fn run<C: ClientIo>(

@@ -87,6 +87,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         control::platform_role_trusted_only,
         data::two_logins_on_the_data_listener_only,
         data::data_cancel_timeouts_and_cap,
+        data::a_data_write_as_the_router_decides_is_answered_or_never_ran,
+        data::replacing_a_router_cuts_no_data_request,
         wake::wake_and_coalescing,
         wake::wake_errors,
         wake::hold_during_restoring,
@@ -96,7 +98,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
 
 /// Measurements too long for every push, run with `--ignored` (bench.yml).
 fn ignored_tests() -> Vec<(&'static str, TestFn)> {
-    tests![robustness::replacement_table]
+    tests![robustness::replacement_table, data::data_replacement_table]
 }
 
 fn main() -> ExitCode {
