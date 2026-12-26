@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::https::{self, Target};
 use crate::identity::IdentityStore;
-use crate::routes::Upstream;
+use crate::routes::{Upstream, WakeTarget};
 
 /// The agent answers within 15 s; allow for the network.
 const WAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(17);
@@ -41,6 +41,26 @@ struct WakeResponse {
     port: u16,
     #[serde(default)]
     woke: bool,
+}
+
+/// One request to the agent of `node_id` at `target`, with this router's service certificate; the
+/// server must present that node's.
+pub async fn ask_agent(
+    identity: &IdentityStore,
+    node_id: &str,
+    target: &WakeTarget,
+    method: Method,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<https::Response, String> {
+    let _ = identity.refresh();
+    let identity = identity.current().ok_or("no service identity")?;
+    let config = identity.wake_client(node_id).map_err(|e| e.to_string())?;
+    let addr = SocketAddr::new(target.host, target.port);
+    let authority = addr.to_string();
+    let server_name = ServerName::IpAddress(PkiIpAddr::from(target.host));
+    let server = Target { addr, server_name, authority: &authority };
+    https::request(config, server, method, &target.path, body, 64 * 1024, timeout).await.map_err(|e| e.to_string())
 }
 
 pub struct Waker {
@@ -86,30 +106,11 @@ impl Waker {
         let Some(target) = upstream.wake.as_ref() else {
             return WakeOutcome::Failed("no wake_url in the routes".to_owned());
         };
-        let _ = self.identity.refresh();
-        let Some(identity) = self.identity.current() else {
-            return WakeOutcome::Failed("no service identity".to_owned());
-        };
-        let config = match identity.wake_client(&upstream.node_id) {
-            Ok(c) => c,
-            Err(e) => return WakeOutcome::Failed(e.to_string()),
-        };
-        let addr = SocketAddr::new(target.host, target.port);
-        let authority = addr.to_string();
-        let server_name = ServerName::IpAddress(PkiIpAddr::from(target.host));
         let started = std::time::Instant::now();
-        let resp = https::request(
-            config,
-            Target { addr, server_name, authority: &authority },
-            Method::POST,
-            &target.path,
-            Some(b"{}".to_vec()),
-            64 * 1024,
-            WAKE_REQUEST_TIMEOUT,
-        )
-        .await;
+        let body = Some(b"{}".to_vec());
+        let resp = ask_agent(&self.identity, &upstream.node_id, target, Method::POST, body, WAKE_REQUEST_TIMEOUT).await;
         let outcome = match resp {
-            Err(e) => WakeOutcome::Failed(e.to_string()),
+            Err(e) => WakeOutcome::Failed(e),
             Ok(r) if r.status == 200 => match serde_json::from_slice::<WakeResponse>(&r.body) {
                 Ok(w) => match w.address.parse() {
                     Ok(ip) if w.port != 0 => WakeOutcome::Ready { addr: SocketAddr::new(ip, w.port), woke: w.woke },
