@@ -158,8 +158,13 @@ fn auth_code(body: &[u8]) -> Option<u32> {
 /// Logs in as `user` to `main` with the login's keys and reads up to the first
 /// `ReadyForQuery`.
 pub async fn login(s: &mut TcpStream, user: &str, keys: &Keys) -> Result<(), String> {
+    login_to(s, user, "main", keys).await
+}
+
+/// [`login`] to another database.
+pub async fn login_to(s: &mut TcpStream, user: &str, database: &str, keys: &Keys) -> Result<(), String> {
     let w = |e: std::io::Error| format!("write: {e}");
-    s.write_all(&startup(user, "main")).await.map_err(w)?;
+    s.write_all(&startup(user, database)).await.map_err(w)?;
     let (tag, body) = read_message(s).await?;
     if tag != b'R' || auth_code(&body) != Some(10) {
         return Err(format!("no SASL request: {}", if tag == b'E' { error_code(&body) } else { (tag as char).into() }));

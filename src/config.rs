@@ -68,6 +68,9 @@ pub struct Config {
     pub failed_hold_timeout: Duration,
     /// Longest a client waits until its address is known as an app's (crate::apps).
     pub app_hold: Duration,
+    /// An app's session that has been quiet for this long gives its server connection back and
+    /// gets one again with its next message (crate::session, "rest"). Zero: it keeps it.
+    pub app_rest_after: Duration,
     pub report_interval: Duration,
     pub routes_wait_s: u32,
     pub prepared_per_server: usize,
@@ -341,6 +344,7 @@ impl Config {
             hold_timeout: millis(env, "OXARIUM_ROUTER_HOLD_MS", 30_000)?,
             failed_hold_timeout: millis(env, "OXARIUM_ROUTER_FAILED_HOLD_MS", 5_000)?,
             app_hold: millis(env, "OXARIUM_ROUTER_APP_HOLD_MS", 10_000)?,
+            app_rest_after: millis(env, "OXARIUM_ROUTER_APP_REST_MS", 10_000)?,
             report_interval: millis(env, "OXARIUM_ROUTER_REPORT_INTERVAL_MS", 10_000)?,
             routes_wait_s: parse(env, "OXARIUM_ROUTER_ROUTES_WAIT_S")?.unwrap_or(55),
             prepared_per_server: parse(env, "OXARIUM_ROUTER_PREPARED_PER_SERVER")?.unwrap_or(500),
@@ -406,6 +410,7 @@ mod tests {
         assert_eq!(c.server_idle_timeout, Duration::from_secs(60));
         assert_eq!(c.wake_retry_window, Duration::from_secs(30));
         assert_eq!(c.hold_timeout, Duration::from_secs(30));
+        assert_eq!(c.app_rest_after, Duration::from_secs(10));
         assert_eq!(c.report_interval, Duration::from_secs(10));
         assert_eq!(c.max_message_bytes, 64 << 20);
         // 256 MiB: an eighth for what passes, 8 MiB the largest held, an eighth for what stays.

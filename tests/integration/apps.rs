@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use oxarium_router_testkit::docker::PgContainer;
 use oxarium_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
 use oxarium_router_testkit::routes::{DbSpec, Keys, LoginSpec, new_ref};
 use serde_json::{Value, json};
@@ -13,22 +14,22 @@ use tokio_postgres::{Client, NoTls};
 use crate::harness::{Env, RouterHandle, TestResult, db_message, ensure, err, sqlstate, user};
 
 /// The address of an app's instance, as the router sees it.
-fn at(n: u8) -> IpAddr {
+pub fn at(n: u8) -> IpAddr {
     IpAddr::from([127, 0, 0, n])
 }
 
 /// One app's database and role in the shared instance.
-struct AppDb {
-    name: String,
+pub struct AppDb {
+    pub name: String,
     /// What the app's compose file says.
     user: &'static str,
     database: &'static str,
 }
 
 /// The shared instance and a node that knows where the apps' instances are.
-struct Shared {
-    db: DbSpec,
-    apps: Vec<AppDb>,
+pub struct Shared {
+    pub db: DbSpec,
+    pub apps: Vec<AppDb>,
     agent: FakeAgent,
 }
 
@@ -36,13 +37,26 @@ fn no_wake() -> WakeFn {
     Arc::new(|_| Box::pin(async { WakeReply::Error(404, "instance_not_found") }))
 }
 
-const PASSWORD: &str = "postgres";
+pub const PASSWORD: &str = "postgres";
 
 impl Shared {
     /// One database for each of `names` (user and database of a compose file), all with the same
     /// password, `limit` connections at most.
     async fn new(env: &Env, names: &[(&'static str, &'static str)], limit: u32) -> Result<Self, String> {
+        Self::on(env, &env.pg, names, limit).await
+    }
+
+    /// The same in an instance of its own.
+    pub async fn on(
+        env: &Env,
+        pg: &PgContainer,
+        names: &[(&'static str, &'static str)],
+        limit: u32,
+    ) -> Result<Self, String> {
         let (mut db, _) = env.database(60);
+        if let Some(upstream) = db.upstream.as_mut() {
+            upstream.addr = pg.host_addr().await?;
+        }
         db.roles.clear();
         db.logins.clear();
         let mut apps = Vec::new();
@@ -50,9 +64,9 @@ impl Shared {
             let name = format!("a_{}", &new_ref()[..8]);
             // The router's key for Postgres is not the password of the compose file.
             let upstream = Keys::derive(&new_ref(), 4096);
-            env.pg.create_role(&name, &upstream, &format!("CONNECTION LIMIT {limit}")).await?;
-            env.pg.psql(&format!("CREATE DATABASE {name} OWNER {name}")).await?;
-            env.pg.psql(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC")).await?;
+            pg.create_role(&name, &upstream, &format!("CONNECTION LIMIT {limit}")).await?;
+            pg.psql(&format!("CREATE DATABASE {name} OWNER {name}")).await?;
+            pg.psql(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC")).await?;
             db.roles.push((name.clone(), upstream));
             db.logins.push(LoginSpec {
                 user: name.clone(),
@@ -69,7 +83,7 @@ impl Shared {
     }
 
     /// The routes' entry of app `n`, with an instance `i<n>-<address>` at each address.
-    fn route(&self, n: usize, addresses: &[u8]) -> Value {
+    pub fn route(&self, n: usize, addresses: &[u8]) -> Value {
         let app = &self.apps[n];
         json!({
             "instances": addresses.iter().map(|a| json!({
@@ -84,7 +98,7 @@ impl Shared {
     }
 
     /// Puts an instance of app `n` at an address, as its node sees it.
-    fn place(&self, n: usize, address: u8) {
+    pub fn place(&self, n: usize, address: u8) {
         self.agent.place(&format!("i{n}-{address}"), Some(at(address)));
     }
 
@@ -94,7 +108,7 @@ impl Shared {
 }
 
 /// The end of a test: later ones find no app in the routes.
-async fn done(env: &Env, h: RouterHandle) -> TestResult {
+pub async fn done(env: &Env, h: RouterHandle) -> TestResult {
     env.cp.set_extra("apps", json!([]));
     h.stop().await;
     Ok(())
@@ -107,14 +121,22 @@ async fn connect_from(
     database: Option<&str>,
     password: &str,
 ) -> Result<Client, tokio_postgres::Error> {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind(SocketAddr::new(at(from), 0)).unwrap();
-    let stream = socket.connect(router).await.unwrap();
     let mut config = tokio_postgres::Config::new();
     config.user(user).password(password);
     if let Some(d) = database {
         config.dbname(d);
     }
+    connect_with(router, from, &config).await
+}
+
+pub async fn connect_with(
+    router: SocketAddr,
+    from: u8,
+    config: &tokio_postgres::Config,
+) -> Result<Client, tokio_postgres::Error> {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(at(from), 0)).unwrap();
+    let stream = socket.connect(router).await.unwrap();
     let (client, conn) = config.connect_raw(stream, NoTls).await?;
     tokio::spawn(async move {
         let _ = conn.await;
@@ -126,7 +148,7 @@ async fn postgres_from(router: SocketAddr, from: u8) -> Result<Client, tokio_pos
     connect_from(router, from, "postgres", Some("postgres"), PASSWORD).await
 }
 
-async fn text(c: &Client, sql: &str) -> Result<String, String> {
+pub async fn text(c: &Client, sql: &str) -> Result<String, String> {
     c.query_one(sql, &[]).await.map(|r| r.get(0)).map_err(|e| format!("{sql}: {e}"))
 }
 

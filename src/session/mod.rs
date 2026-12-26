@@ -8,13 +8,15 @@
 //! 2. **Login**: per-database client cap, startup parameters, the cancel key,
 //!    and in session mode the client's server connection.
 //! 3. **Data path**: [`pump::Pump`], attaching and releasing server
-//!    connections in transaction mode.
+//!    connections in transaction mode; an app's session gives its own back
+//!    while it is quiet (`rest`).
 //! 4. **Cleanup**: a server connection goes back to the pool only in a
 //!    known-clean state (rolled back, `DISCARD ALL` in session mode);
 //!    otherwise its query is cancelled and it is closed. The client's own
 //!    connection ends as [`crate::farewell`] says.
 
 pub mod pump;
+mod rest;
 pub mod tracker;
 
 use std::net::SocketAddr;
@@ -29,7 +31,7 @@ use crate::apps::{self, App, Visitor};
 use crate::budget::Source;
 use crate::cancel::Scope;
 use crate::params::{self, ParamMap};
-use crate::pool::{AcquireError, Asked, DbPool, KillReason, Outside, SessionCtl};
+use crate::pool::{AcquireError, Asked, DbPool, KillReason, Outside, SESSION_WAIT, SessionCtl};
 use crate::prepared::ClientStatements;
 use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
@@ -711,6 +713,8 @@ async fn setup<C: ClientIo>(
         max_server_statements: router.config.prepared_per_server,
     };
     let mut attached: Option<Conn> = None;
+    // What is known of the code in an app's database, if its sessions may rest.
+    let mut code = None;
     match mode {
         PoolMode::Transaction => {
             let welcome = match pool.welcome(&role) {
@@ -745,7 +749,7 @@ async fn setup<C: ClientIo>(
             } else if routes::is_data_role(&role) {
                 Box::pin(pool.acquire_outside(&router, &role, Outside::Data)).await
             } else {
-                Box::pin(pool.acquire_session(&router, &role)).await
+                Box::pin(pool.acquire_session(&router, &role, SESSION_WAIT)).await
             };
             let mut conn = match acquired {
                 Ok(c) => c,
@@ -791,6 +795,16 @@ async fn setup<C: ClientIo>(
                     }
                 }
             }
+            if routes::is_app_role(&role) && !router.config.app_rest_after.is_zero() {
+                let known = pool.code_of(&conn);
+                if Box::pin(rest::know_the_code(&mut conn, &known)).await.is_err() {
+                    cancel.key.detach();
+                    pool.release(conn, false);
+                    fatal(&mut io, &mut out, "57P03", "the database is starting or unavailable, retry shortly").await;
+                    return None;
+                }
+                code = Some(known);
+            }
             for (k, v) in conn.state.params.iter() {
                 backend::put_parameter_status(&mut out, k.as_bytes(), v.as_bytes());
             }
@@ -803,12 +817,18 @@ async fn setup<C: ClientIo>(
     let mut pump =
         Pump::new(io, cin, cs, mode, router.config.max_message_bytes, router.config.max_held_message, ctl.clone());
     pump.leave_attached = routes::is_data_role(&role);
-    pump.definitions = Some(Box::new(pump::DefinitionStore {
+    let store = || pump::DefinitionStore {
         definitions: pool.definitions.clone(),
         budget: router.stays.clone(),
         database: pool.db_ref.clone(),
         source,
-    }));
+    };
+    pump.definitions = Some(Box::new(store()));
+    if let Some(code) = code {
+        let stays = rest::hidden(&client_params.extra);
+        pump.rest = Some(Box::new(rest::Rest::new(store(), code, stays)));
+        ctl.may_rest(!stays);
+    }
     pump.cout = out;
     if let Some(conn) = attached {
         pump.attach(conn);
@@ -912,6 +932,16 @@ async fn run<C: ClientIo>(
         match event {
             Ok(Event::NeedServer) if pump.mode == PoolMode::Transaction && traffic_refused(pool, pump) => {
                 waited = Duration::ZERO;
+            }
+            Ok(Event::NeedServer) if pump.mode == PoolMode::Session => {
+                if let Some(ended) = Box::pin(rest::wake(router, pool, role, pump, cancel, ctl)).await {
+                    return ended;
+                }
+            }
+            Ok(Event::Rest) => {
+                if let Some(ended) = Box::pin(rest::rest(pool, pump, cancel, ctl)).await {
+                    return ended;
+                }
             }
             Ok(Event::NeedServer) => {
                 let since = now.checked_sub(std::mem::take(&mut waited)).unwrap_or(now);

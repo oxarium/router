@@ -26,7 +26,7 @@ use crate::params::ParamMap;
 use crate::protocol::backend::ErrorFields;
 use crate::router::Router;
 use crate::routes::{DbRoute, DbStatus, Login, PoolMode, Snapshot};
-use crate::server::{self, Conn, ConnectError};
+use crate::server::{self, Conn, ConnectError, ServerConn};
 use crate::wake::WakeOutcome;
 
 /// Idle connections unused for longer are checked before reuse.
@@ -87,7 +87,10 @@ const OUTSIDE_WAIT: Duration = Duration::from_secs(2);
 /// Longest a session-mode client waits for its share of the pool before the
 /// `53300` refusal: a slot frees up when another session client leaves, as
 /// during a router rollout.
-const SESSION_WAIT: Duration = Duration::from_secs(2);
+pub const SESSION_WAIT: Duration = Duration::from_secs(2);
+/// While somebody waits for that, an app's session that has been quiet for this long is asked to
+/// rest, the quietest first.
+const MAKE_ROOM_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a client waits for new routes when Postgres refuses the role's key and the routes
 /// have no old one to try (database.md "During a rotation").
@@ -168,6 +171,78 @@ pub struct SessionCtl {
     pub server_inode: AtomicU64,
     /// The pressure level the session works by (crate::pressure::Level), set by the watcher.
     level: AtomicU8,
+    /// Whether it may give its server connection back while it is quiet ([`MAY_REST`]), and
+    /// whether it was asked to ([`ASKED_TO_REST`]).
+    rest: AtomicU8,
+    /// When it was asked and kept the connection: `moved_at` and one.
+    kept_at: AtomicU64,
+}
+
+/// An app's session (crate::session, "rest").
+const MAY_REST: u8 = 1;
+const ASKED_TO_REST: u8 = 2;
+
+/// What the router knows of the code in an app's database, its functions, views, defaults and
+/// policies: whether any of it can leave something in a session that nobody can see afterwards
+/// (crate::session, "rest").
+///
+/// Postgres is asked as the app's first sessions begin ([`Code::said`]). After that every change
+/// passes as a text of the app's ([`Code::changes`]); code that can change code itself counts as
+/// hiding something. So while it [`Code::is_plain`], no session can have called code that hides
+/// something, also none that is gone by now.
+#[derive(Debug, Default)]
+pub struct Code {
+    /// The instance it is in, as the pool counts them.
+    upstream_gen: u64,
+    /// 0: nobody has asked Postgres.
+    known: AtomicU8,
+}
+
+/// Postgres did not say. A session that begins does not ask again: one that rests does.
+const CODE_SILENT: u8 = 1;
+const CODE_PLAIN: u8 = 2;
+/// For as long as the router and the instance run.
+const CODE_HIDES: u8 = 3;
+
+impl Code {
+    /// Whether Postgres has yet to be asked.
+    pub fn is_unknown(&self) -> bool {
+        self.known.load(Ordering::Acquire) == 0
+    }
+
+    /// Postgres says that the code is plain, or that some of it hides something; `None`: it did not
+    /// say.
+    pub fn said(&self, plain: Option<bool>) {
+        self.goes_on(|now| match plain {
+            Some(false) => Some(CODE_HIDES),
+            Some(true) => (now < CODE_PLAIN).then_some(CODE_PLAIN),
+            None => (now == 0).then_some(CODE_SILENT),
+        });
+    }
+
+    /// A text that changes code is about to pass. `hides`: it makes some that hides something.
+    /// While nothing is known, nobody can say what the text takes away.
+    pub fn changes(&self, hides: bool) {
+        self.goes_on(|now| (hides || now < CODE_PLAIN).then_some(CODE_HIDES));
+    }
+
+    fn goes_on(&self, to: impl Fn(u8) -> Option<u8>) {
+        let mut now = self.known.load(Ordering::Acquire);
+        while let Some(then) = to(now) {
+            match self.known.compare_exchange_weak(now, then, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(other) => now = other,
+            }
+        }
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.known.load(Ordering::Acquire) == CODE_PLAIN
+    }
+
+    pub fn hides(&self) -> bool {
+        self.known.load(Ordering::Acquire) == CODE_HIDES
+    }
 }
 
 impl SessionCtl {
@@ -186,6 +261,39 @@ impl SessionCtl {
     /// How long it has moved nothing, at least.
     pub fn still(&self) -> Duration {
         self.looks.since(self.moved_at.load(Ordering::Relaxed))
+    }
+
+    /// Whether the session may give its server connection back while it is quiet.
+    pub fn may_rest(&self, may: bool) {
+        self.rest.store(if may { MAY_REST } else { 0 }, Ordering::Release);
+    }
+
+    /// Whether there is a reason to ask it to: it may, it has a server connection, and it has
+    /// moved nothing for `still` (nor since it was asked last and kept the connection).
+    fn could_rest(&self, still: Duration) -> bool {
+        self.rest.load(Ordering::Acquire) == MAY_REST
+            && self.attached_gen.load(Ordering::Acquire) != 0
+            && self.still() >= still
+            && self.kept_at.load(Ordering::Relaxed) != self.moved_at.load(Ordering::Relaxed) + 1
+    }
+
+    /// Asks it to give its server connection back at its next quiet moment.
+    fn ask_to_rest(&self) -> bool {
+        let asked = self.rest.compare_exchange(MAY_REST, ASKED_TO_REST, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if asked {
+            self.waker.wake();
+        }
+        asked
+    }
+
+    /// Whether it was asked to since it was looked at last (for its own task).
+    pub fn asked_to_rest(&self) -> bool {
+        self.rest.compare_exchange(ASKED_TO_REST, MAY_REST, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// It was asked and keeps the connection: it is asked again once it has moved something.
+    pub fn keeps_its_connection(&self) {
+        self.kept_at.store(self.moved_at.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
     /// A new pressure level: the session's task wakes and applies it.
@@ -490,6 +598,8 @@ pub struct DbPool {
     route_flags: AtomicU8,
     state: Mutex<PoolState>,
     welcome: Mutex<HashMap<Arc<str>, Arc<ParamMap>>>,
+    /// Of each app's database, by its role.
+    codes: Mutex<HashMap<Arc<str>, Arc<Code>>>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
     /// Free `platform` connections ([`OutsideShare`]).
     platform: OutsideShare,
@@ -543,6 +653,7 @@ impl DbPool {
             route_flags: AtomicU8::new(flags(&route)),
             route: RwLock::new(route),
             welcome: Mutex::new(HashMap::new()),
+            codes: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             platform,
             data,
@@ -639,8 +750,8 @@ impl DbPool {
 
     /// Up to `max` sessions in transaction mode or of the Data API that are not told to end yet,
     /// and have moved nothing for `still` at least, are told to leave at their first quiet moment
-    /// ([`KillReason::Leaving`]); other sessions in session mode go on to the end of the grace.
-    /// Returns how many were told.
+    /// ([`KillReason::Leaving`]), and so are those that hold no server connection; other sessions in
+    /// session mode go on to the end of the grace. Returns how many were told.
     fn leave_some(&self, max: usize, still: Duration) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
@@ -648,13 +759,47 @@ impl DbPool {
             if n == max {
                 break;
             }
-            let leaves = s.mode == PoolMode::Transaction || crate::routes::is_data_role(&s.role);
+            let leaves = s.mode == PoolMode::Transaction
+                || crate::routes::is_data_role(&s.role)
+                || s.ctl.attached_gen.load(Ordering::Acquire) == 0;
             if leaves && s.ctl.killed().is_none() && s.ctl.still() >= still {
                 s.ctl.kill(KillReason::Leaving);
                 n += 1;
             }
         }
         n
+    }
+
+    /// Asks up to `most` sessions that have been quiet for `still` to give their server connection
+    /// back, the quietest first. Returns how many were asked.
+    fn ask_to_rest(&self, most: usize, still: Duration) -> usize {
+        let mut quiet: Vec<Arc<SessionCtl>> = {
+            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.values().filter(|s| s.ctl.could_rest(still)).map(|s| s.ctl.clone()).collect()
+        };
+        quiet.sort_by_key(|ctl| std::cmp::Reverse(ctl.still()));
+        quiet.iter().take(most).filter(|ctl| ctl.ask_to_rest()).count()
+    }
+
+    /// What the router knows of the code in the database that `conn` goes to, an app's.
+    pub fn code_of(&self, conn: &ServerConn) -> Arc<Code> {
+        let upstream_gen = conn.upstream_gen;
+        let mut codes = self.codes.lock().unwrap_or_else(|p| p.into_inner());
+        match codes.get(&conn.role) {
+            Some(code) if code.upstream_gen == upstream_gen => code.clone(),
+            // Its instance has gone, and so does its session.
+            Some(code) if code.upstream_gen > upstream_gen => Arc::default(),
+            _ => {
+                let code = Arc::new(Code { upstream_gen, ..Code::default() });
+                codes.insert(conn.role.clone(), code.clone());
+                code
+            }
+        }
+    }
+
+    /// Whether `conn` goes to the instance that the routes name now.
+    pub fn is_current(&self, conn: &ServerConn) -> bool {
+        self.lock().upstream_gen == conn.upstream_gen
     }
 
     fn kill_sessions(&self, mut pick: impl FnMut(&SessionEntry) -> Option<KillReason>) -> usize {
@@ -831,11 +976,17 @@ impl DbPool {
     }
 
     /// Takes a server connection for a session-mode client, which holds it
-    /// until it disconnects. While session clients already hold
-    /// [`session_cap`] connections it waits up to [`SESSION_WAIT`] for one
-    /// to leave, then refuses with [`AcquireError::SessionLimit`].
-    pub async fn acquire_session(&self, router: &Router, role: &Arc<str>) -> Result<Conn, AcquireError> {
-        self.take_session_slot(SESSION_WAIT).await?;
+    /// until it disconnects or rests. While session clients already hold
+    /// [`session_cap`] connections it waits up to `within` ([`SESSION_WAIT`]
+    /// for a new client) for one to leave, then refuses with
+    /// [`AcquireError::SessionLimit`].
+    pub async fn acquire_session(
+        &self,
+        router: &Router,
+        role: &Arc<str>,
+        within: Duration,
+    ) -> Result<Conn, AcquireError> {
+        self.take_session_slot(within).await?;
         // Given back on an error, and if this future is dropped while it waits.
         let mut slot = SessionSlotGuard { pool: self, armed: true };
         let mut conn = self.acquire(router, role).await?;
@@ -864,6 +1015,7 @@ impl DbPool {
             if now >= deadline {
                 return Err(AcquireError::SessionLimit);
             }
+            self.ask_to_rest(1, MAKE_ROOM_AFTER);
             let _ = tokio::time::timeout((deadline - now).min(Duration::from_millis(100)), freed).await;
         }
     }
@@ -1261,8 +1413,8 @@ impl Pools {
         }
     }
 
-    /// Tells up to `max` sessions in transaction mode that have moved nothing for `still` to leave
-    /// at their first quiet moment (shutdown). Returns how many were told.
+    /// Tells up to `max` sessions that can leave ([`DbPool::leave_some`]) and have moved nothing for
+    /// `still` to do so at their first quiet moment (shutdown). Returns how many were told.
     pub fn leave_some(&self, max: usize, still: Duration) -> usize {
         let mut told = 0;
         for pool in self.all() {
@@ -1272,6 +1424,12 @@ impl Pools {
             told += pool.leave_some(max - told, still);
         }
         told
+    }
+
+    /// Asks up to `most` sessions of each database that have been quiet for `still` to give their
+    /// server connection back. Returns how many were asked.
+    pub fn ask_to_rest(&self, most: usize, still: Duration) -> usize {
+        self.all().iter().map(|p| p.ask_to_rest(most, still)).sum()
     }
 
     /// Ends every session (shutdown).
@@ -1301,7 +1459,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{AcquireError, DbPool, KillReason, OutsideShare, SessionCtl, session_cap};
+    use super::{AcquireError, Code, DbPool, KillReason, OutsideShare, SessionCtl, session_cap};
     use crate::routes::{DbRoute, DbStatus};
 
     #[test]
@@ -1319,6 +1477,74 @@ mod tests {
         assert_eq!(leaving.0, shutdown.0, "the same SQLSTATE");
         assert!(leaving.1.starts_with(shutdown.1), "the shutdown's last word …");
         assert!(leaving.1.ends_with("nothing was running"), "… and that nothing ran");
+    }
+
+    /// Code is known to be plain only if nothing has changed it while nobody knew.
+    #[test]
+    fn code_is_plain_from_the_first_look_on() {
+        type Step<'a> = &'a dyn Fn(&Code);
+        let after = |steps: &[Step]| {
+            let code = Code::default();
+            steps.iter().for_each(|step| step(&code));
+            (code.is_unknown(), code.is_plain(), code.hides())
+        };
+        let plain: Step = &|c| c.said(Some(true));
+        let hides: Step = &|c| c.said(Some(false));
+        let silent: Step = &|c| c.said(None);
+        let change: Step = &|c| c.changes(false);
+        let hiding_change: Step = &|c| c.changes(true);
+        assert_eq!(after(&[]), (true, false, false));
+        assert_eq!(after(&[silent]), (false, false, false));
+        assert_eq!(after(&[plain, change]), (false, true, false));
+        assert_eq!(after(&[silent, plain, change]), (false, true, false));
+        assert_eq!(after(&[plain, silent, plain]), (false, true, false));
+        let never = (false, false, true);
+        assert_eq!(after(&[hides, plain]), never);
+        assert_eq!(after(&[change, plain]), never);
+        assert_eq!(after(&[silent, change, plain]), never);
+        assert_eq!(after(&[plain, hiding_change, plain]), never);
+        assert_eq!(after(&[plain, hides, plain, silent]), never);
+    }
+
+    /// A session of an app is asked to give its connection back when it is quiet, once: again only
+    /// after it has moved, if it kept the connection.
+    #[test]
+    fn a_quiet_session_is_asked_to_rest_once() {
+        let pool = pool(5);
+        let looks = crate::pressure::Looks::default();
+        let session = |id: u64, role: &str, may: bool| {
+            let ctl = Arc::new(SessionCtl::new(looks.clone()));
+            pool.register_session(id, None, role.into(), None, crate::routes::PoolMode::Session, ctl.clone());
+            ctl.may_rest(may);
+            ctl.attached_gen.store(1, std::sync::atomic::Ordering::Release);
+            ctl
+        };
+        let first = session(1, "a_aaaaaaaa", true);
+        looks.look();
+        let (second, other) = (session(2, "a_aaaaaaaa", true), session(3, "app", false));
+        let ask = |most: usize| pool.ask_to_rest(most, Duration::from_millis(100));
+        assert_eq!(ask(8), 0, "none is quiet yet");
+        for _ in 0..4 {
+            looks.look();
+        }
+        assert_eq!(ask(1), 1);
+        assert!(first.asked_to_rest() && !first.asked_to_rest(), "the quietest, and it hears it once");
+        assert!(!second.asked_to_rest());
+        first.keeps_its_connection();
+        assert_eq!(ask(8), 1);
+        assert!(second.asked_to_rest() && !first.asked_to_rest() && !other.asked_to_rest());
+        // The second one rests; the first one moves again.
+        second.attached_gen.store(0, std::sync::atomic::Ordering::Release);
+        first.moved();
+        assert_eq!(ask(8), 0);
+        for _ in 0..4 {
+            looks.look();
+        }
+        assert_eq!(ask(8), 1);
+        assert!(first.asked_to_rest());
+        // At a stop those without a server connection go at their first quiet moment.
+        assert_eq!(pool.leave_some(8, Duration::ZERO), 1);
+        assert_eq!(second.killed(), Some(KillReason::Leaving));
     }
 
     fn pool(size: usize) -> Arc<DbPool> {

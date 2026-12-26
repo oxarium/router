@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
+use super::rest::Rest;
 use super::tracker::{ClientState, MAX_TRACKED_BYTES, TrackError, Tracker};
 use crate::budget::{Budget, Share, Source};
 use crate::pool::{KillReason, SessionCtl};
@@ -28,7 +29,7 @@ use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_parse, parse_target};
 use crate::protocol::{ProtocolError, read_header};
 use crate::routes::PoolMode;
-use crate::server::{Conn, READ_BUFFER};
+use crate::server::{Conn, READ_BUFFER, ServerState};
 
 /// A client transport. TCP clients can wait for readability without a
 /// buffer; other transports (TLS) are simply read.
@@ -125,6 +126,8 @@ pub enum Event {
     NeedServer,
     /// Transaction mode: the attached server finished the transaction.
     Release,
+    /// An app's session is quiet and was asked to give its server connection back.
+    Rest,
     /// A client message must be held whole and needs this much budget.
     NeedBudget(usize),
     /// A server message must be held whole and needs this much budget.
@@ -241,6 +244,13 @@ pub struct Pump<C> {
     /// A Data API session: it keeps its server connection, and may leave with it attached when
     /// nothing is owed on it and no transaction is open ([`KillReason::Leaving`]).
     pub leave_attached: bool,
+    /// An app's session, which gives its server connection back while it is quiet.
+    pub rest: Option<Box<Rest>>,
+}
+
+/// Whether a backslash escapes in every string that the client sends now.
+fn escapes(server: &ServerState) -> bool {
+    server.params.get("standard_conforming_strings") == Some("off")
 }
 
 impl<C: ClientIo> Pump<C> {
@@ -286,6 +296,7 @@ impl<C: ClientIo> Pump<C> {
             discard_left: 0,
             applied: crate::pressure::Level::Calm,
             leave_attached: false,
+            rest: None,
         }
     }
 
@@ -395,22 +406,39 @@ impl<C: ClientIo> Pump<C> {
     /// one that owes nothing, holds nothing and has no transaction open), nothing of the client's
     /// unanswered or half read, nothing waiting to be written ([`KillReason::Leaving`]).
     fn quiet(&self) -> bool {
-        let client_quiet = self.cin.is_empty()
+        (self.server.is_none() || self.leave_attached) && self.idle()
+    }
+
+    /// Nothing is under way: nothing of the client's unanswered or half read, nothing waiting to be
+    /// written to it, and a server connection owes nothing, holds nothing and has no transaction
+    /// open.
+    fn idle(&self) -> bool {
+        self.cin.is_empty()
             && self.cout.is_empty()
             && !self.client_flush_pending
             && self.c_stream_left == 0
-            && self.budget.is_none();
-        let server_quiet = match &self.server {
-            None => true,
-            Some(s) => {
-                self.leave_attached
-                    && self.s_stream_left == 0
-                    && self.tracker.is_idle()
-                    && s.rbuf.is_empty()
-                    && s.state.wbuf.is_empty()
-            }
-        };
-        client_quiet && server_quiet
+            && self.budget.is_none()
+            && self.server.as_ref().is_none_or(|s| {
+                self.s_stream_left == 0 && self.tracker.is_idle() && s.rbuf.is_empty() && s.state.wbuf.is_empty()
+            })
+    }
+
+    /// Whether the session was asked to rest and does so now. One that is in the middle of
+    /// something is asked again when it has gone on.
+    fn rests(&self) -> bool {
+        let Some(rest) = &self.rest else { return false };
+        if !self.ctl.asked_to_rest() {
+            return false;
+        }
+        if rest.stays() {
+            self.ctl.may_rest(false);
+            return false;
+        }
+        let rests = self.idle();
+        if !rests {
+            self.ctl.keeps_its_connection();
+        }
+        rests
     }
 
     /// Whether `reason` ends the session now: a session told to leave goes when it is quiet.
@@ -556,6 +584,9 @@ impl<C: ClientIo> Pump<C> {
                 if told && self.quiet() {
                     return Poll::Ready(Ok(Event::Killed(KillReason::Leaving)));
                 }
+                if self.rests() {
+                    return Poll::Ready(Ok(Event::Rest));
+                }
                 self.shrink_idle();
                 return Poll::Pending;
             }
@@ -634,6 +665,9 @@ impl<C: ClientIo> Pump<C> {
                     return Ok(None);
                 }
                 s.state.wbuf.extend_from_slice(&self.cin[..n]);
+                if let Some(rest) = self.rest.as_mut() {
+                    rest.passes(&self.cin[..n], escapes(&s.state));
+                }
                 self.cin.advance(n);
                 self.c_stream_left -= n;
                 self.progress = true;
@@ -786,6 +820,10 @@ impl<C: ClientIo> Pump<C> {
                     continue;
                 }
                 if streamable && total > STREAM_THRESHOLD {
+                    if let Some(rest) = self.rest.as_mut().filter(|_| !self.tracker.skipping()) {
+                        rest.streams(h.tag);
+                        rest.passes(&self.cin[5..], escapes(&s.state));
+                    }
                     self.tracker.on_client_streamed(h.tag)?;
                     let n = self.cin.len();
                     s.state.wbuf.extend_from_slice(&self.cin);
@@ -817,6 +855,10 @@ impl<C: ClientIo> Pump<C> {
                 Err(bytes) => return Ok(Some(Event::NeedDefinitionBudget(bytes))),
             };
             let Some(s) = self.server.as_mut() else { return Ok(None) };
+            // What the server skips leaves nothing there.
+            if let Some(rest) = self.rest.as_mut().filter(|_| !self.tracker.skipping()) {
+                rest.saw(h.tag, &self.cin[5..total], escapes(&s.state));
+            }
             // Read where it is: taking it out of the buffer would make both share a counted one.
             self.tracker.on_client_with(h.tag, &self.cin[..total], def, &mut self.cs, &mut s.state, &mut self.cout)?;
             self.cin.advance(total);
@@ -900,7 +942,12 @@ impl<C: ClientIo> Pump<C> {
                 self.progress = true;
                 continue;
             }
-            self.tracker.on_server(h.tag, &s.rbuf[..total], &mut self.cs, &mut s.state, &mut self.cout)?;
+            let instead = match self.rest.as_mut() {
+                Some(rest) if h.tag == backend::ERROR_RESPONSE => rest.failed(&s.rbuf[5..total]),
+                _ => None,
+            };
+            let msg = instead.as_deref().unwrap_or(&s.rbuf[..total]);
+            self.tracker.on_server(h.tag, msg, &mut self.cs, &mut s.state, &mut self.cout)?;
             s.rbuf.advance(total);
             self.server_budget = None;
             self.progress = true;

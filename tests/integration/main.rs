@@ -16,6 +16,7 @@ mod data;
 mod harness;
 mod memory;
 mod pooling;
+mod rest;
 mod robustness;
 mod rotation;
 mod wake;
@@ -104,6 +105,14 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         apps::a_rotation_and_a_removed_app,
         apps::an_app_has_no_more_connections_than_its_role,
         apps::the_agent_may_be_away_for_a_moment,
+        rest::an_apps_own_setting_is_never_lost,
+        rest::a_session_that_rests_goes_on_as_it_was,
+        rest::what_a_session_holds_keeps_its_connection,
+        rest::a_result_that_changed_is_said_as_postgres_says_it,
+        rest::a_cancel_finds_its_session_after_a_rest,
+        rest::a_session_that_wakes_waits_for_a_place,
+        rest::many_sessions_share_few_connections,
+        rest::a_session_rests_through_a_restart,
     ]
 }
 

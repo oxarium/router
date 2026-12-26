@@ -17,6 +17,9 @@ use crate::routes::{RouteStore, Snapshot};
 use crate::scram::KEY_LEN;
 use crate::wake::Waker;
 
+/// Sessions of one database that are asked to rest at once (crate::session, "rest").
+const REST_AT_ONCE: usize = 8;
+
 pub struct Router {
     pub config: Config,
     pub routes: RouteStore,
@@ -114,11 +117,19 @@ impl Router {
 
     /// Closes idle server connections every few seconds.
     pub async fn run_reaper(self: Arc<Self>) {
-        let tick = (self.config.server_idle_timeout / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+        let mut tick = (self.config.server_idle_timeout / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+        let rest_after = self.config.app_rest_after;
+        if !rest_after.is_zero() {
+            tick = tick.min(rest_after / 2).max(Duration::from_millis(50));
+        }
         let mut interval = tokio::time::interval(tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            // A few at a time: each has Postgres look at what it would leave.
+            while !rest_after.is_zero() && self.pools.ask_to_rest(REST_AT_ONCE, rest_after) > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let n = self.pools.reap_idle(self.config.server_idle_timeout);
             if n > 0 {
                 tracing::debug!(closed = n, "closed idle server connections");
