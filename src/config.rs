@@ -66,6 +66,8 @@ pub struct Config {
     pub wake_retry_window: Duration,
     pub hold_timeout: Duration,
     pub failed_hold_timeout: Duration,
+    /// Longest a client waits until its address is known as an app's (crate::apps).
+    pub app_hold: Duration,
     pub report_interval: Duration,
     pub routes_wait_s: u32,
     pub prepared_per_server: usize,
@@ -338,6 +340,7 @@ impl Config {
             wake_retry_window: millis(env, "OXARIUM_ROUTER_WAKE_RETRY_MS", 30_000)?,
             hold_timeout: millis(env, "OXARIUM_ROUTER_HOLD_MS", 30_000)?,
             failed_hold_timeout: millis(env, "OXARIUM_ROUTER_FAILED_HOLD_MS", 5_000)?,
+            app_hold: millis(env, "OXARIUM_ROUTER_APP_HOLD_MS", 10_000)?,
             report_interval: millis(env, "OXARIUM_ROUTER_REPORT_INTERVAL_MS", 10_000)?,
             routes_wait_s: parse(env, "OXARIUM_ROUTER_ROUTES_WAIT_S")?.unwrap_or(55),
             prepared_per_server: parse(env, "OXARIUM_ROUTER_PREPARED_PER_SERVER")?.unwrap_or(500),

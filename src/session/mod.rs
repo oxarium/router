@@ -3,7 +3,8 @@
 //! 1. **Handshake** (bounded by the auth timeout): encryption requests are
 //!    declined, a `CancelRequest` is forwarded, the startup message is
 //!    validated, and the client authenticates (SCRAM, or the control
-//!    plane's trusted preamble).
+//!    plane's trusted preamble). In between, a client whose user names no
+//!    database is looked up by its address ([`crate::apps`]).
 //! 2. **Login**: per-database client cap, startup parameters, the cancel key,
 //!    and in session mode the client's server connection.
 //! 3. **Data path**: [`pump::Pump`], attaching and releasing server
@@ -24,6 +25,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::apps::{self, App, Visitor};
 use crate::budget::Source;
 use crate::cancel::Scope;
 use crate::params::{self, ParamMap};
@@ -178,13 +180,14 @@ fn split_user(user: &str) -> Option<(&str, &str)> {
     (routes::valid_name(login) && routes::valid_ref(db_ref)).then_some((login, db_ref))
 }
 
-async fn handshake<C: ClientIo>(
+/// The first half of the handshake: what the client asks for, and as which user.
+async fn read_hello<C: ClientIo>(
     router: &Router,
     io: &mut C,
     cin: &mut BytesMut,
     out: &mut BytesMut,
     entry: &Entry,
-) -> Result<LoggedIn, End> {
+) -> Result<(Startup, String), End> {
     let mut negotiations = 0;
     let startup = loop {
         match read_startup(io, cin, out).await? {
@@ -227,7 +230,19 @@ async fn handshake<C: ClientIo>(
         fatal(io, out, "28000", "no PostgreSQL user name specified in startup packet").await;
         return Err(End);
     };
+    Ok((startup, user))
+}
 
+/// The second half: who it is. `app`: the client is an instance of this app, by its address.
+async fn authenticate<C: ClientIo>(
+    router: &Router,
+    io: &mut C,
+    cin: &mut BytesMut,
+    out: &mut BytesMut,
+    entry: &Entry,
+    (startup, user): (Startup, String),
+    app: Option<Arc<App>>,
+) -> Result<LoggedIn, End> {
     if let Entry::Trusted { db_ref, role } = entry {
         let Some(route) = router.routes.get(db_ref) else {
             fatal(io, out, "3D000", "database does not exist").await;
@@ -266,9 +281,11 @@ async fn handshake<C: ClientIo>(
     }
 
     let database = startup.get("database").unwrap_or(&user);
-    if database != "main" {
-        let shown = if database.len() <= 63 && database.bytes().all(|b| b.is_ascii_graphic()) { database } else { "?" };
-        fatal(io, out, "3D000", &format!("database \"{shown}\" does not exist")).await;
+    let shown = if database.len() <= 63 && database.bytes().all(|b| b.is_ascii_graphic()) { database } else { "?" };
+    let no_such_database = format!("database \"{shown}\" does not exist");
+    // Said before the exchange where it tells nothing: no login has a database of such a name.
+    if split_user(&user).is_some() && database != routes::MAIN && !routes::is_app_role(database) {
+        fatal(io, out, "3D000", &no_such_database).await;
         return Err(End);
     }
 
@@ -276,7 +293,8 @@ async fn handshake<C: ClientIo>(
     // same exchange against a fake verifier and fail the same way.
     let snapshot = router.routes.snapshot();
     let now = std::time::SystemTime::now();
-    let found = split_user(&user).and_then(|(login, db_ref)| {
+    let by_ref = || {
+        let (login, db_ref) = split_user(&user)?;
         let route = snapshot.databases.get(db_ref)?;
         let l = route.logins.get(login)?;
         // The snapshot parser already refuses such logins; `platform` is
@@ -284,16 +302,32 @@ async fn handshake<C: ClientIo>(
         if l.expired(now) || l.role == routes::PLATFORM_ROLE {
             return None;
         }
+        // An app's login works at the app's address only: its neighbours in the instance see its
+        // name, and its password is the one of a compose file.
+        if routes::is_app_role(&l.role) && !l.is_session_login() {
+            return None;
+        }
         if let Entry::Relay { db_ref: allowed } = entry
             && (allowed != db_ref || !l.is_session_login())
         {
             return None;
         }
-        Some((route.clone(), l.clone()))
-    });
+        Some((route.clone(), l.clone(), routes::database_of(&l.role) == database))
+    };
+    let of_app = |app: &App| {
+        let meant = app.find(&user, database)?;
+        let route = snapshot.databases.get(&meant.db_ref)?;
+        let l = route.logins.get(&meant.login)?;
+        (routes::is_app_role(&l.role) && !l.expired(now))
+            .then(|| (route.clone(), l.clone(), meant.database == database))
+    };
+    let found = match &app {
+        Some(app) => of_app(app),
+        None => by_ref(),
+    };
     let fake_verifier;
     let (verifier, fake) = match &found {
-        Some((_, l)) => (&l.verifier, false),
+        Some((_, l, _)) => (&l.verifier, false),
         None => {
             fake_verifier = scram::fake_verifier(&router.mock_secret(&snapshot), &user);
             (&fake_verifier, true)
@@ -303,7 +337,7 @@ async fn handshake<C: ClientIo>(
     // router reads the clock itself (database.md "During a rotation").
     let previous = found
         .as_ref()
-        .and_then(|(_, l)| l.living_previous(now))
+        .and_then(|(_, l, _)| l.living_previous(now))
         .map(|p| scram::PreviousKeys { stored_key: &p.stored_key, server_key: &p.server_key });
 
     backend::put_auth_sasl(out);
@@ -336,22 +370,26 @@ async fn handshake<C: ClientIo>(
     let last = read_auth(io, cin, out).await?;
     match scram::server_final_with(&exchange, verifier, previous, fake, &last) {
         Ok((server_final, stored_key)) => {
-            let Some((route, login)) = found else {
+            let Some((route, login, has_database)) = found else {
                 // Unreachable: a fake verifier never succeeds.
                 fatal(io, out, "28P01", "password authentication failed").await;
                 return Err(End);
             };
             backend::put_auth_sasl_final(out, server_final.as_bytes());
             backend::put_auth_ok(out);
+            if !has_database {
+                fatal(io, out, "3D000", &no_such_database).await;
+                return Err(End);
+            }
             let role: Arc<str> = login.role.as_str().into();
             let mode = login.mode;
             Ok(LoggedIn { route, login: Some(login), stored_key: Some(stored_key), role, mode, startup })
         }
         Err(scram::ScramError::InvalidProof) => {
-            if let Some(pool) = found.as_ref().and_then(|(r, _)| router.pools.get_or_create(router, &r.db_ref)) {
+            if let Some(pool) = found.as_ref().and_then(|(r, _, _)| router.pools.get_or_create(router, &r.db_ref)) {
                 pool.stats.error();
             }
-            tracing::debug!(db_ref = split_user(&user).map(|(_, r)| r).unwrap_or("<invalid>"), "authentication failed");
+            tracing::debug!(db_ref = split_user(&user).map(|(_, r)| r).unwrap_or("<none>"), "authentication failed");
             fatal(io, out, "28P01", &format!("password authentication failed{}", shown_user(&user))).await;
             Err(End)
         }
@@ -577,6 +615,12 @@ impl<C: ClientIo> Session<C> {
     }
 }
 
+async fn timed_out<C: ClientIo, T>(io: &mut C, out: &mut BytesMut, peer: SocketAddr) -> Option<T> {
+    tracing::debug!(%peer, "authentication timed out");
+    fatal(io, out, "08P01", "canceling authentication due to timeout").await;
+    None
+}
+
 async fn setup<C: ClientIo>(
     router: &Arc<Router>,
     mut io: C,
@@ -588,23 +632,35 @@ async fn setup<C: ClientIo>(
     let source = matches!(entry, Entry::Pg).then(|| Source::of(peer.ip()));
     let scope = entry.scope();
     let mut out = BytesMut::new();
-    let logged =
-        // Large, short-lived futures are boxed so that the session future,
-        // which every idle client keeps, stays small.
-        match Box::pin(tokio::time::timeout(
-            router.config.auth_timeout,
-            handshake(&router, &mut io, &mut cin, &mut out, &entry),
-        ))
-        .await
-        {
-            Ok(Ok(l)) => l,
-            Ok(Err(End)) => return None,
-            Err(_) => {
-                tracing::debug!(%peer, "authentication timed out");
-                fatal(&mut io, &mut out, "08P01", "canceling authentication due to timeout").await;
+    let mut deadline = tokio::time::Instant::now() + router.config.auth_timeout;
+    // Large, short-lived futures are boxed so that the session future, which every idle client
+    // keeps, stays small.
+    let hello = Box::pin(read_hello(&router, &mut io, &mut cin, &mut out, &entry));
+    let hello = match tokio::time::timeout_at(deadline, hello).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(End)) => return None,
+        Err(_) => return timed_out(&mut io, &mut out, peer).await,
+    };
+    let mut app = None;
+    if entry == Entry::Pg && split_user(&hello.1).is_none() {
+        let asked = tokio::time::Instant::now();
+        match Box::pin(apps::visitor(&router, peer.ip())).await {
+            Visitor::App(a) => app = Some(a),
+            Visitor::Unknown => {}
+            Visitor::Unconfirmed => {
+                fatal(&mut io, &mut out, "57P03", "the database is starting or unavailable, retry shortly").await;
                 return None;
             }
-        };
+        }
+        // The router's time, not the client's.
+        deadline += asked.elapsed();
+    }
+    let login = Box::pin(authenticate(&router, &mut io, &mut cin, &mut out, &entry, hello, app));
+    let logged = match tokio::time::timeout_at(deadline, login).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(End)) => return None,
+        Err(_) => return timed_out(&mut io, &mut out, peer).await,
+    };
     let LoggedIn { route, login, stored_key, role, mode, startup } = logged;
     let Some(pool) = router.pools.get_or_create(&router, &route.db_ref) else {
         fatal(&mut io, &mut out, "57P03", "the database is starting or unavailable, retry shortly").await;

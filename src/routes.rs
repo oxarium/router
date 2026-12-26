@@ -17,6 +17,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use crate::apps::Apps;
 use crate::scram::{KEY_LEN, Key, Verifier};
 
 /// How a login's clients share server connections.
@@ -76,7 +77,7 @@ pub struct Upstream {
     pub wake: Option<WakeTarget>,
 }
 
-/// The agent's wake endpoint for this instance.
+/// An endpoint of a node's agent for one instance: its wake, or where it is ([`crate::apps`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeTarget {
     pub host: IpAddr,
@@ -107,7 +108,8 @@ impl std::fmt::Debug for PreviousVerifier {
     }
 }
 
-/// A login clients may use: `<user>.<ref>`.
+/// A login clients may use: `<user>.<ref>`, or an app's own user at its own address when the role
+/// is an app's ([`crate::apps`]).
 #[derive(Debug)]
 pub struct Login {
     pub user: String,
@@ -181,6 +183,8 @@ impl std::fmt::Debug for DbRoute {
 pub struct Snapshot {
     pub generation: u64,
     pub databases: HashMap<String, Arc<DbRoute>>,
+    /// The apps that share a database.
+    pub apps: Apps,
     /// Shared secret for fake-verifier salts, if the control plane sends one
     /// (see SECURITY.md, "Enumeration").
     pub mock_secret: Option<Zeroizing<[u8; KEY_LEN]>>,
@@ -204,6 +208,8 @@ impl Snapshot {
 struct RawSnapshot {
     generation: u64,
     databases: Vec<serde_json::Value>,
+    #[serde(default)]
+    apps: Vec<serde_json::Value>,
     #[serde(default)]
     scram_mock_secret: Option<Zeroizing<String>>,
 }
@@ -400,17 +406,16 @@ fn decode_key(field: &str, b64: &str) -> Result<Key, RouteError> {
     Ok(key)
 }
 
-fn parse_wake_url(url: &str) -> Result<WakeTarget, RouteError> {
-    let uri: Uri = url.parse().map_err(|_| err("wake_url: invalid URL"))?;
+/// The URL of an agent's endpoint, in the routes' field `field`.
+pub fn parse_agent_url(field: &str, url: &str) -> Result<WakeTarget, RouteError> {
+    let bad = |what: &str| err(format!("{field}: {what}"));
+    let uri: Uri = url.parse().map_err(|_| bad("invalid URL"))?;
     if uri.scheme_str() != Some("https") {
-        return Err(err("wake_url: must be https"));
+        return Err(bad("must be https"));
     }
-    let host = uri.host().ok_or_else(|| err("wake_url: missing host"))?;
-    let host: IpAddr = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .map_err(|_| err("wake_url: host must be an IP address"))?;
+    let host = uri.host().ok_or_else(|| bad("missing host"))?;
+    let host: IpAddr =
+        host.trim_start_matches('[').trim_end_matches(']').parse().map_err(|_| bad("host must be an IP address"))?;
     let port = uri.port_u16().unwrap_or(443);
     let path = uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
     Ok(WakeTarget { host, port, path })
@@ -435,7 +440,7 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
             if u.port == 0 {
                 return Err(err("upstream.port must be positive"));
             }
-            let wake = u.wake_url.as_deref().map(parse_wake_url).transpose()?;
+            let wake = u.wake_url.as_deref().map(|url| parse_agent_url("wake_url", url)).transpose()?;
             Some(Upstream { instance_id: u.instance_id, node_id: u.node_id, addr: SocketAddr::new(ip, u.port), wake })
         }
     };
@@ -568,7 +573,7 @@ pub fn parse_snapshot(body: &[u8]) -> Result<(Snapshot, Vec<String>), RouteError
             Some(Zeroizing::new(crate::scram::sha256(&raw)))
         }
     };
-    Ok((Snapshot { generation: raw.generation, databases, mock_secret }, skipped))
+    Ok((Snapshot { generation: raw.generation, databases, apps: Apps::parse(raw.apps), mock_secret }, skipped))
 }
 
 // ---- the store -------------------------------------------------------------------
@@ -860,12 +865,15 @@ mod tests {
             let route = serde_json::json!({
                 "generation": 1,
                 "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
-                    "pool": { "size": 5, "max_clients": 200 }, "logins": [login] }]
+                    "pool": { "size": 5, "max_clients": 200 }, "logins": [login] }],
+                "apps": [{ "databases": [{ "user": "umami", "database": "umami", "ref": "k3x9p2m7q4r8tz",
+                                           "login": "a_7hq2m4xk" }] }]
             });
             parse_snapshot(route.to_string().as_bytes()).unwrap().0
         };
         let snap = snapshot("a_7hq2m4xk", "a_7hq2m4xk", Some("a_7hq2m4xk"));
         assert_eq!(snap.databases["k3x9p2m7q4r8tz"].logins["a_7hq2m4xk"].mode, PoolMode::Session);
+        assert!(!snap.apps.is_empty());
         assert_eq!(snapshot("app", "app", None).databases.len(), 1);
         assert_eq!(snapshot("app", "app", Some("main")).databases.len(), 1);
         for (role, database) in [

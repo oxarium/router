@@ -9,6 +9,7 @@
 // A test binary (custom harness): panics and output are how it reports.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout, clippy::print_stderr)]
 
+mod apps;
 mod auth;
 mod control;
 mod data;
@@ -93,6 +94,16 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         wake::wake_errors,
         wake::hold_during_restoring,
         wake::wake_outlasts_agent_restart,
+        // The last ones: while the routes have an app, a user without a ref waits (crate::apps).
+        apps::two_apps_with_the_same_names_never_meet,
+        apps::an_address_that_changed_hands_waits_for_its_routes,
+        apps::an_app_may_be_faster_than_its_route,
+        apps::an_apps_login_works_at_its_own_address_only,
+        apps::another_database_and_a_wrong_password,
+        apps::a_cancel_reaches_its_own_query_only,
+        apps::a_rotation_and_a_removed_app,
+        apps::an_app_has_no_more_connections_than_its_role,
+        apps::the_agent_may_be_away_for_a_moment,
     ]
 }
 
