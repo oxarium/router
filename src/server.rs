@@ -83,6 +83,8 @@ pub struct ServerConn {
     pub addr: SocketAddr,
     /// The pool's upstream generation when this connection was opened.
     pub upstream_gen: u64,
+    /// When it began to open. It keeps the defaults that its role and its database had then.
+    pub opened_at: Instant,
     pub cancel: Arc<CancelTarget>,
     pub state: ServerState,
     pub last_used: Instant,
@@ -204,6 +206,7 @@ pub async fn connect(
     startup_timeout: Duration,
     tight: bool,
 ) -> Result<Conn, ConnectError> {
+    let opened_at = Instant::now();
     let stream = match tokio::time::timeout(connect_timeout, crate::sockopt::connect_server(addr, tight)).await {
         Err(_) => return Err(ConnectError::Unreachable(std::io::ErrorKind::TimedOut.into())),
         Ok(Err(e)) if is_unreachable(&e) => return Err(ConnectError::Unreachable(e)),
@@ -214,6 +217,7 @@ pub async fn connect(
     crate::sockopt::server(&stream);
     match tokio::time::timeout(startup_timeout, startup(stream, addr, role, creds, upstream_gen)).await {
         Ok(Ok(mut conn)) => {
+            conn.opened_at = opened_at;
             conn.tightened = tight;
             conn.inode = crate::sockopt::inode(&conn.stream);
             Ok(conn)
@@ -334,6 +338,7 @@ async fn startup(
                     role: role.clone(),
                     addr,
                     upstream_gen,
+                    opened_at: Instant::now(),
                     cancel: Arc::new(CancelTarget::new(addr, pid, secret)),
                     state: ServerState {
                         params,

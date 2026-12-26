@@ -210,6 +210,8 @@ pub struct Rest {
     streaming: Streaming,
     /// Something of it is in no view of Postgres's.
     stays: bool,
+    /// A text of it may have changed the defaults of its role or its database.
+    pub(super) defaults: bool,
     unnamed: Unnamed,
     kept: Vec<u8>,
     kept_share: Option<Share>,
@@ -249,6 +251,7 @@ impl Rest {
             words: Words::default(),
             streaming: Streaming::No,
             stays,
+            defaults: false,
             unnamed: Unnamed::None,
             kept: Vec::new(),
             kept_share: None,
@@ -266,10 +269,6 @@ impl Rest {
     /// `'…'` (`standard_conforming_strings` is off).
     pub fn saw(&mut self, tag: u8, body: &[u8], escapes: bool) {
         self.text_ends();
-        if self.code.hides() && self.lost.is_empty() {
-            // Nothing that a text says would change anything.
-            return;
-        }
         let text = match tag {
             frontend::QUERY => {
                 self.unnamed_ends();
@@ -356,6 +355,7 @@ impl Rest {
         if read.changes_code {
             self.code.changes(read.code_hides);
         }
+        self.defaults |= read.defaults;
         if read.hides {
             self.keeps_its_connection();
         }
@@ -431,7 +431,7 @@ impl Rest {
         let bytes = query.len() + param_types.len();
         self.kept = Vec::new();
         self.unnamed = Unnamed::Unsure;
-        if self.stays {
+        if self.stays() {
             return;
         }
         if bytes <= KEPT_FREE || bytes > KEPT_AT_MOST {
@@ -1042,6 +1042,7 @@ enum After {
     SetName,
     /// `EXECUTE` in code of PL/pgSQL.
     Execute,
+    Alter,
 }
 
 /// What a statement is, as far as its strings may be code.
@@ -1067,6 +1068,8 @@ struct Reading {
     changes_code: bool,
     /// And what comes may leave in any session what no view shows.
     code_hides: bool,
+    /// The next sessions may have other defaults (`ALTER ROLE … SET`, `ALTER DATABASE … SET`).
+    defaults: bool,
 }
 
 /// Reads the texts a client sends, in as many parts as they come, for what no view shows
@@ -1184,6 +1187,10 @@ impl Words {
             self.reading.code_hides |= !first && self.statement == Statement::Function;
         }
         self.after = match (self.after, word) {
+            (After::Alter, b"role" | b"user" | b"database") => {
+                self.reading.defaults = true;
+                After::Nothing
+            }
             // `CREATE TRIGGER … EXECUTE FUNCTION`, `GRANT EXECUTE ON`: nothing runs.
             (After::Execute, b"function" | b"procedure" | b"on") => After::Nothing,
             (After::Execute, _) => self.executes(),
@@ -1196,6 +1203,7 @@ impl Words {
             (After::Set, b"session") | (_, b"set") => After::Set,
             (After::Set, _) => After::SetName,
             (_, b"execute") if matches!(self.statement, Statement::Do | Statement::Function) => After::Execute,
+            (_, b"alter") => After::Alter,
             _ => After::Nothing,
         };
     }
@@ -1207,7 +1215,7 @@ impl Words {
         After::Nothing
     }
 
-    /// Something that is no word follows `SET`, the name behind it, or `EXECUTE`.
+    /// Something that is no word follows `SET`, the name behind it, `EXECUTE` or `ALTER`.
     fn sign_follows(&mut self, b: u8) {
         if self.after == After::Nothing || b.is_ascii_whitespace() {
             return;
@@ -1221,6 +1229,11 @@ impl Words {
             (After::Execute, _, _) => self.executes(),
             (After::Set, b'.' | b'/' | b'-', _) | (After::SetName, b'.', _) => {
                 self.found();
+                After::Nothing
+            }
+            // A comment.
+            (After::Alter, b'/' | b'-', _) => {
+                self.reading.defaults = true;
                 After::Nothing
             }
             _ => After::Nothing,
@@ -1509,6 +1522,32 @@ mod tests {
             let said = read(text, false);
             assert_eq!((said.changes_code, said.changes_code && said.code_hides), (changes_code, code_hides), "{text}");
         }
+    }
+
+    #[test]
+    fn a_text_says_whether_the_next_session_begins_with_something_else() {
+        for text in [
+            "ALTER DATABASE \"a_1\" SET search_path TO a, public",
+            "alter role current_user set work_mem = '7MB'",
+            "BEGIN; ALTER USER a SET timezone = 'UTC'; COMMIT",
+            "ALTER /* its */ ROLE a RESET ALL",
+            "DO $$ BEGIN EXECUTE 'ALTER DATABASE ' || current_database() || ' SET search_path = a'; END $$",
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = a', current_database()); END $$",
+        ] {
+            assert!(read(text, false).defaults, "{text}");
+        }
+        for text in
+            ["ALTER TABLE role ADD database int", "SELECT 'alter database a'", "SELECT 1 -- alter role", "SET ROLE a"]
+        {
+            assert!(!read(text, false).defaults, "{text}");
+        }
+        // One that never rests is read for it as well.
+        let mut r = Rest::new(store(0), Arc::default(), true);
+        r.saw(frontend::QUERY, b"SELECT 1\0", false);
+        assert!(!r.defaults);
+        r.saw(frontend::QUERY, b"ALTER ROLE a SET work_mem = '7MB'\0", false);
+        r.saw(frontend::QUERY, b"COMMIT\0", false);
+        assert!(r.defaults);
     }
 
     #[test]

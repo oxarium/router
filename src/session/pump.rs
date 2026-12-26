@@ -128,6 +128,8 @@ pub enum Event {
     Release,
     /// An app's session is quiet and was asked to give its server connection back.
     Rest,
+    /// It may have changed what the app's next sessions begin with.
+    Defaults,
     /// A client message must be held whole and needs this much budget.
     NeedBudget(usize),
     /// A server message must be held whole and needs this much budget.
@@ -441,6 +443,16 @@ impl<C: ClientIo> Pump<C> {
         rests
     }
 
+    /// Whether a text of the client's may have changed the defaults of its role or its database,
+    /// and its transaction is over. Once for each.
+    fn changed_defaults(&mut self) -> bool {
+        let changed = self.rest.as_ref().is_some_and(|r| r.defaults) && self.idle();
+        if changed && let Some(rest) = &mut self.rest {
+            rest.defaults = false;
+        }
+        changed
+    }
+
     /// Whether `reason` ends the session now: a session told to leave goes when it is quiet.
     fn ends(&self, reason: KillReason) -> bool {
         reason != KillReason::Leaving || self.quiet()
@@ -583,6 +595,9 @@ impl<C: ClientIo> Pump<C> {
                 // last flush): it goes now, not at the client's next message.
                 if told && self.quiet() {
                     return Poll::Ready(Ok(Event::Killed(KillReason::Leaving)));
+                }
+                if self.changed_defaults() {
+                    return Poll::Ready(Ok(Event::Defaults));
                 }
                 if self.rests() {
                     return Poll::Ready(Ok(Event::Rest));

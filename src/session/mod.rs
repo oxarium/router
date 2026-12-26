@@ -943,6 +943,7 @@ async fn run<C: ClientIo>(
                     return ended;
                 }
             }
+            Ok(Event::Defaults) => pool.defaults_changed(role),
             Ok(Event::Rest) => {
                 if let Some(ended) = Box::pin(rest::rest(pool, pump, cancel, ctl)).await {
                     return ended;

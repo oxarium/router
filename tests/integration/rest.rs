@@ -608,3 +608,38 @@ pub async fn sessions_that_rest_count_for_an_apps_limit(env: Arc<Env>) -> TestRe
     drop(open);
     done(&env, h).await
 }
+
+/// What an app makes the default of its role or its database is there for its next session, also
+/// while server connections from before are left.
+pub async fn an_apps_next_session_has_its_new_defaults(env: Arc<Env>) -> TestResult {
+    let shared = apps_at(&env, &env.pg, &[191], 60).await?;
+    let h = env.router(&[]).await?;
+    let app = &shared.apps[0].name;
+    let one = client(h.pg, 191, "one").await?;
+    let before = client(h.pg, 191, "before").await?;
+    drop(client(h.pg, 191, "gone").await?);
+    let until = Instant::now() + Duration::from_secs(5);
+    while connected(&env.pg, app).await? != ["-", "before", "one"] {
+        ensure(Instant::now() < until, "nobody left a server connection")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    run(&one, "BEGIN; ALTER ROLE CURRENT_USER SET work_mem = '7MB'").await?;
+    run(&one, "COMMIT").await?;
+    let by_code = "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = other', current_database()); END $$";
+    run(&one, by_code).await?;
+    let defaults = "SELECT current_setting('work_mem') || ' ' || current_setting('search_path')";
+    let next = client(h.pg, 191, "next").await?;
+    ensure(text(&next, defaults).await? == "7MB other", text(&next, defaults).await?)?;
+    // As in Postgres, a session keeps those it began with, and nobody else gets them from it.
+    ensure(text(&before, "SHOW work_mem").await? == "4MB", "a session's defaults changed under it")?;
+    drop((one, before));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut more = Vec::new();
+    for _ in 0..3 {
+        let c = client(h.pg, 191, "more").await?;
+        ensure(text(&c, defaults).await? == "7MB other", "a session has the defaults from before")?;
+        more.push(c);
+    }
+    drop((next, more));
+    done(&env, h).await
+}

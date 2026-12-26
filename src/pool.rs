@@ -415,6 +415,8 @@ struct PoolState {
     closed: bool,
     /// Connections held (or being acquired) by session-mode clients.
     session_held: usize,
+    /// The roles whose defaults have changed, and when ([`DbPool::defaults_changed`]).
+    defaults_since: HashMap<Arc<str>, Instant>,
 }
 
 /// Most connections session-mode clients may hold: all but two, so
@@ -441,6 +443,11 @@ impl PoolState {
             dead.push(c);
         }
         None
+    }
+
+    /// Whether `conn` has defaults that its role's next sessions do not.
+    fn is_outdated(&self, conn: &ServerConn) -> bool {
+        self.defaults_since.get(&conn.role).is_some_and(|since| conn.opened_at < *since)
     }
 
     /// At the end of the queue, unless `since` is before others began to wait.
@@ -649,6 +656,7 @@ impl DbPool {
                 upstream_gen: 1,
                 closed: false,
                 session_held: 0,
+                defaults_since: HashMap::new(),
             }),
             route_flags: AtomicU8::new(flags(&route)),
             route: RwLock::new(route),
@@ -1095,7 +1103,8 @@ impl DbPool {
         loop {
             let waiter = {
                 let mut st = self.lock();
-                if !reusable || st.closed || conn.upstream_gen != st.upstream_gen || st.total > st.size {
+                let reusable = reusable && conn.upstream_gen == st.upstream_gen && !st.is_outdated(&conn);
+                if !reusable || st.closed || st.total > st.size {
                     st.total -= 1;
                     st.grant_slots();
                     break;
@@ -1118,6 +1127,24 @@ impl DbPool {
             }
         }
         tokio::spawn(conn.terminate());
+    }
+
+    /// The defaults of `role` or of its database have changed (`ALTER ROLE … SET`): its next
+    /// sessions get server connections that were opened after that.
+    pub fn defaults_changed(&self, role: &Arc<str>) {
+        let closing: Vec<Conn> = {
+            let mut st = self.lock();
+            st.defaults_since.insert(role.clone(), Instant::now());
+            let (close, keep): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut st.idle).into_iter().partition(|c| c.role == *role);
+            st.idle = keep;
+            st.total -= close.len();
+            st.grant_slots();
+            close
+        };
+        for c in closing {
+            tokio::spawn(c.terminate());
+        }
     }
 
     /// Closes idle connections unused for `max_idle`. Returns how many.
@@ -1706,6 +1733,7 @@ mod tests {
             role: role.clone(),
             addr,
             upstream_gen: 1,
+            opened_at: std::time::Instant::now(),
             cancel: Arc::new(crate::cancel::CancelTarget::new(addr, 1, 1)),
             state: Default::default(),
             last_used: std::time::Instant::now(),
@@ -1740,6 +1768,30 @@ mod tests {
         }
         let mut next = Box::pin(pool.acquire(&router, &role));
         assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "the next one gets it at once");
+    }
+
+    /// The idle ones close at once, one that a session has when it comes back.
+    #[tokio::test]
+    async fn a_connection_with_old_defaults_serves_no_other_session() {
+        let pool = full_pool(3);
+        let (role, other): (Arc<str>, Arc<str>) = ("a_aaaaaaaa".into(), "a_bbbbbbbb".into());
+        let left = || {
+            let st = pool.lock();
+            (st.total, st.idle.iter().map(|c| c.role.clone()).collect::<Vec<_>>())
+        };
+        let (idle, _first) = conn(&role).await;
+        let (used, _second) = conn(&role).await;
+        let (others, _third) = conn(&other).await;
+        pool.release(idle, true);
+        pool.release(others, true);
+        pool.defaults_changed(&role);
+        assert_eq!(left(), (2, vec![other.clone()]));
+        pool.release(used, true);
+        assert_eq!(left(), (1, vec![other.clone()]));
+        let (new, _fourth) = conn(&role).await;
+        pool.lock().total += 1;
+        pool.release(new, true);
+        assert_eq!(left(), (2, vec![other, role]));
     }
 
     /// Whoever waited for something else first (its share of the memory) stands where it would

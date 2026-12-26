@@ -116,6 +116,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rest::an_apps_extensions_leave_nothing_unseen,
         rest::a_session_that_rests_wakes_its_instance,
         rest::sessions_that_rest_count_for_an_apps_limit,
+        rest::an_apps_next_session_has_its_new_defaults,
     ]
 }
 
