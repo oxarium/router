@@ -50,8 +50,8 @@ async fn run(c: &Client, sql: &str) -> TestResult {
 async fn connected(pg: &PgContainer, app: &str) -> Result<Vec<String>, String> {
     let names = pg
         .psql(&format!(
-            "SELECT coalesce(nullif(application_name, ''), '-') FROM pg_stat_activity \
-             WHERE usename = '{app}' ORDER BY 1 COLLATE \"C\""
+            "SELECT name FROM (SELECT coalesce(nullif(application_name, ''), '-') AS name FROM pg_stat_activity \
+             WHERE usename = '{app}') AS open ORDER BY name COLLATE \"C\""
         ))
         .await?;
     Ok(names.split_whitespace().map(str::to_owned).collect())
