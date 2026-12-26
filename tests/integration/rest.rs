@@ -398,6 +398,61 @@ pub async fn a_session_that_wakes_waits_for_a_place(env: Arc<Env>) -> TestResult
     done(&env, h).await
 }
 
+/// A connection that was given up counts in Postgres until its process has ended. A session that wakes
+/// meanwhile hears nothing of it: the router asks again for a moment, and only then says what
+/// Postgres does.
+pub async fn a_place_that_is_not_free_yet_is_waited_for(env: Arc<Env>) -> TestResult {
+    let pg = PgContainer::start(&["-c", "max_connections=12"]).await?;
+    let shared = apps_at(&env, &pg, &[221], 60).await?;
+    pg.psql("CREATE ROLE other LOGIN PASSWORD 'other'").await?;
+    let h = env.router(&SOON).await?;
+    let app = &shared.apps[0].name;
+    let rests = client(h.pg, 221, "rests").await?;
+    run(&rests, "SET work_mem = '5MB'").await?;
+    only(&pg, app, &[]).await?;
+
+    let mut others = Vec::new();
+    take_every_place(&pg, &mut others).await?;
+    let started = Instant::now();
+    let (said, ()) = tokio::join!(text(&rests, "SHOW work_mem"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        others.pop();
+    });
+    let waited = started.elapsed();
+    ensure(said? == "5MB", "another setting")?;
+    ensure((0.3..1.5).contains(&waited.as_secs_f64()), format!("it went on after {waited:?}"))?;
+
+    only(&pg, app, &[]).await?;
+    take_every_place(&pg, &mut others).await?;
+    let started = Instant::now();
+    let e = client(h.pg, 221, "late").await.err().ok_or("there was a place")?;
+    let waited = started.elapsed();
+    ensure(e.starts_with("late: 53300"), &e)?;
+    ensure((1.9..4.0).contains(&waited.as_secs_f64()), format!("refused after {waited:?}"))?;
+    drop((rests, others));
+    done(&env, h).await?;
+    pg.remove().await;
+    Ok(())
+}
+
+/// Opens connections past the router until Postgres has no place for another.
+async fn take_every_place(pg: &PgContainer, taken: &mut Vec<Client>) -> TestResult {
+    let addr = pg.host_addr().await?;
+    let mut config = tokio_postgres::Config::new();
+    config.host(addr.ip().to_string()).port(addr.port()).user("other").password("other").dbname("main");
+    for _ in 0..20 {
+        match config.connect(NoTls).await {
+            Ok((other, connection)) => {
+                tokio::spawn(connection);
+                taken.push(other);
+            }
+            Err(e) if sqlstate(&e) == "53300" => return Ok(()),
+            Err(e) => return Err(format!("another client: {}: {}", sqlstate(&e), db_message(&e))),
+        }
+    }
+    Err("Postgres has more than 20 places".to_owned())
+}
+
 /// Fourteen connections for the sessions of two apps, 24 in all: every one finds its own settings,
 /// its own statement and its own database, each time.
 pub async fn many_sessions_share_few_connections(env: Arc<Env>) -> TestResult {
@@ -446,7 +501,8 @@ pub async fn many_sessions_share_few_connections(env: Arc<Env>) -> TestResult {
         rounds += session.map_err(|e| e.to_string())??;
     }
     println!("    24 sessions made {rounds} rounds on {most} connections at most");
-    ensure(most <= 14, format!("{most} server connections"))?;
+    // One that was given up for the other app's is seen until its process has ended.
+    ensure(most <= 18, format!("{most} server connections"))?;
     ensure(rounds > 200, format!("only {rounds} rounds"))?;
     done(&env, h).await
 }

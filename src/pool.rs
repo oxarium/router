@@ -92,6 +92,11 @@ pub const SESSION_WAIT: Duration = Duration::from_secs(2);
 /// rest, the quietest first.
 const MAKE_ROOM_AFTER: Duration = Duration::from_secs(1);
 
+/// How long a connection for an app is asked for again when Postgres has no place for it (`53300`).
+/// The pool keeps to its size, so a place that is missing is one that a connection had until a
+/// moment ago: Postgres counts it until its process has ended.
+const PLACE_WAIT: Duration = Duration::from_secs(2);
+
 /// How long a client waits for new routes when Postgres refuses the role's key and the routes
 /// have no old one to try (database.md "During a rotation").
 const KEYS_HOLD: Duration = Duration::from_secs(5);
@@ -1254,6 +1259,7 @@ impl DbPool {
         let mut use_previous = false;
         let mut tried_previous = false;
         let mut held_for_keys = false;
+        let mut no_place_since: Option<Instant> = None;
         loop {
             let route = self.route();
             let generation = self.lock().upstream_gen;
@@ -1353,7 +1359,14 @@ impl DbPool {
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(ConnectError::Server(fields)) => return Err(AcquireError::Upstream(fields)),
+                Err(ConnectError::Server(fields)) => {
+                    let waited = no_place_since.get_or_insert_with(Instant::now).elapsed();
+                    if fields.code != "53300" || !crate::routes::is_app_role(role) || waited >= PLACE_WAIT {
+                        return Err(AcquireError::Upstream(fields));
+                    }
+                    // As long again as it has been so far.
+                    tokio::time::sleep(waited.clamp(Duration::from_millis(20), Duration::from_millis(500))).await;
+                }
                 Err(ConnectError::Refused) if !tried_previous && current.previous.is_some() => {
                     // Postgres has not got the new verifier yet.
                     tried_previous = true;

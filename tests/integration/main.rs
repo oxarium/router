@@ -111,6 +111,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rest::a_result_that_changed_is_said_as_postgres_says_it,
         rest::a_cancel_finds_its_session_after_a_rest,
         rest::a_session_that_wakes_waits_for_a_place,
+        rest::a_place_that_is_not_free_yet_is_waited_for,
         rest::many_sessions_share_few_connections,
         rest::a_session_rests_through_a_restart,
         rest::an_apps_extensions_leave_nothing_unseen,
