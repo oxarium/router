@@ -21,9 +21,11 @@
 //! * the seed of `random()`, and what `currval` and `lastval` say;
 //! * the process id, once somebody has asked for it.
 //!
-//! The router finds them in the texts that pass ([`Words`]): that session keeps its connection. If
-//! the database has a function that may do such a thing, no text says so, and all its sessions
-//! keep theirs ([`Code`]). A false alarm costs memory and nothing else.
+//! The router finds them in the texts that pass ([`Words`]): that session keeps its connection. So
+//! does one that calls a function which runs a text it is given, such as `query_to_xml($1, …)`: the
+//! values of parameters are not read. If the database has a function of its own that may do such a
+//! thing, no text says so, and all its sessions keep theirs ([`Code`]). A false alarm costs memory
+//! and nothing else.
 //!
 //! The statement without a name is in no view either: the router keeps a copy of its text.
 //! Connections of `dblink`, `%_SHARED` of PL/Perl and their like need extensions that the image
@@ -55,14 +57,16 @@ use crate::server::ServerConn;
 const OWN: &[u8] = b"oxarium look";
 
 /// Whether the code in the database can leave something that no view shows, or change code without a
-/// text that says so. In a view, a default or a policy a function is its number ([`HIDING`]).
+/// text that says so. In a view, a default or a policy a function is its number ([`HIDING`]); each of
+/// them is unpacked once.
 macro_rules! code_hides {
     () => {
         r#"(EXISTS (SELECT FROM pg_catalog.pg_proc WHERE oid >= 16384
       AND CASE WHEN prosqlbody IS NULL THEN prosrc ELSE pg_catalog.pg_get_function_sqlbody(oid) END
-        ~* $oxr$(?x)\m(set_config|setseed|pg_backend_pid|currval|lastval|execute|create|alter|drop)\M
+        ~* $oxr$(?x)\m(set_config|setseed|pg_backend_pid|currval|lastval|execute|create|alter|drop
+            |query_to_xml\w*|ts_stat|ts_rewrite|crosstab\w*|connectby\w*)\M
           |\mset\s+(session\s+)?(seed\M|("[^"]*"|[[:alnum:]_$]+)\s*[.]|"[^"]*[.])$oxr$)
-    OR EXISTS (SELECT FROM (
+    OR EXISTS (SELECT FROM (SELECT packed OPERATOR(pg_catalog.||) '' AS tree FROM (
         SELECT ev_action::pg_catalog.text FROM pg_catalog.pg_rewrite WHERE oid >= 16384
         UNION ALL SELECT ev_qual::pg_catalog.text FROM pg_catalog.pg_rewrite WHERE oid >= 16384
         UNION ALL SELECT adbin::pg_catalog.text FROM pg_catalog.pg_attrdef
@@ -72,10 +76,13 @@ macro_rules! code_hides {
         UNION ALL SELECT tgqual::pg_catalog.text FROM pg_catalog.pg_trigger WHERE oid >= 16384
         UNION ALL SELECT typdefaultbin::pg_catalog.text FROM pg_catalog.pg_type WHERE oid >= 16384
         UNION ALL SELECT proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc WHERE oid >= 16384
-      ) AS trees (tree)
+      ) AS found (packed) WHERE packed IS NOT NULL OFFSET 0) AS trees
       WHERE pg_catalog.strpos(tree, ':funcid 2078 ') > 0 OR pg_catalog.strpos(tree, ':funcid 1599 ') > 0
         OR pg_catalog.strpos(tree, ':funcid 2026 ') > 0 OR pg_catalog.strpos(tree, ':funcid 1575 ') > 0
-        OR pg_catalog.strpos(tree, ':funcid 2559 ') > 0))"#
+        OR pg_catalog.strpos(tree, ':funcid 2559 ') > 0 OR pg_catalog.strpos(tree, ':funcid 2924 ') > 0
+        OR pg_catalog.strpos(tree, ':funcid 2927 ') > 0 OR pg_catalog.strpos(tree, ':funcid 2930 ') > 0
+        OR pg_catalog.strpos(tree, ':funcid 3685 ') > 0 OR pg_catalog.strpos(tree, ':funcid 3689 ') > 0
+        OR pg_catalog.strpos(tree, ':funcid 3690 ') > 0))"#
     };
 }
 
@@ -158,9 +165,10 @@ const NO_STATEMENT: &str = "26000";
 /// … and of a connection for which there is no place.
 const NO_PLACE: &str = "53300";
 
-/// The functions whose traces no view shows: `set_config`, `setseed`, `pg_backend_pid`, `currval`
-/// and `lastval`.
-const HIDING: [u32; 5] = [2078, 1599, 2026, 1575, 2559];
+/// The functions whose traces no view shows (`set_config`, `setseed`, `pg_backend_pid`, `currval`,
+/// `lastval`), and those that run a text (`query_to_xml`, `query_to_xmlschema`,
+/// `query_to_xml_and_xmlschema`, `ts_rewrite`, `ts_stat`).
+const HIDING: [u32; 11] = [2078, 1599, 2026, 1575, 2559, 2924, 2927, 2930, 3685, 3689, 3690];
 
 /// Whether one of these settings, which a client asked for at its startup, is in no view
 /// afterwards.
@@ -995,8 +1003,8 @@ async fn prepare_again(conn: &mut ServerConn, statements: &[Kept]) -> Result<Vec
 
 // ---- the texts that pass ---------------------------------------------------------------------
 
-/// The longest word that is looked for is `pg_backend_pid`.
-const LONGEST: usize = 14;
+/// The longest word that is looked for is `query_to_xml_and_xmlschema`.
+const LONGEST: usize = 26;
 
 /// What the hash of a word begins with (FNV-1a): the tag of `$$`.
 const NO_WORD: u32 = 0x811c_9dc5;
@@ -1149,6 +1157,17 @@ impl Words {
         };
         match word {
             b"setseed" | b"currval" | b"lastval" | b"pg_backend_pid" => self.found(),
+            // They run a text, and that may be the value of a parameter.
+            b"query_to_xml"
+            | b"query_to_xmlschema"
+            | b"query_to_xml_and_xmlschema"
+            | b"ts_stat"
+            | b"ts_rewrite"
+            | b"crosstab"
+            | b"crosstab2"
+            | b"crosstab3"
+            | b"crosstab4"
+            | b"connectby" => self.found(),
             b"set_config" if self.inside != Inside::Code || !rest.is_some_and(shows_or_ends) => self.found(),
             _ => {}
         }
@@ -1383,6 +1402,11 @@ mod tests {
             "SELECT set_config('work_mem' || '', '5', false)",
             "SELECT set_config('seed', '0.5', false)",
             "SELECT query_to_xml('SELECT set_config(''app.tenant'', ''5'', false)', true, true, '')",
+            "SELECT query_to_xml($1, true, true, '')",
+            "SELECT Query_To_XML_and_XMLSchema($1, $2, $3, $4)",
+            "SELECT word FROM ts_stat($1)",
+            "SELECT * FROM crosstab($1) AS ct (id int, a text, b text)",
+            "CREATE FUNCTION f(q text) RETURNS xml LANGUAGE sql AS $$ SELECT query_to_xml(q, true, true, 'n') $$",
             "SELECT setseed(0.5), random()",
             "SET seed = 0.5",
             "SET SESSION seed TO 0.5",
@@ -1444,6 +1468,8 @@ mod tests {
             "DO $$ BEGIN CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE PROCEDURE f(); END $$",
             "DO $$ BEGIN UPDATE t SET a = b.c; END $$",
             "SELECT nextval('t_id_seq')",
+            "SELECT cursor_to_xml('c', 10, true, true, '')",
+            "SELECT query_to_xml_and_xmlschema2, ts_stats FROM crosstabs",
             "SELECT preset, subset_of FROM offset_x",
         ] {
             assert!(!hides(text), "{text}");

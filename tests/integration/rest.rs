@@ -119,17 +119,22 @@ pub async fn an_apps_own_setting_is_never_lost(env: Arc<Env>) -> TestResult {
     ensure(listed == "0", "pg_settings has a setting of an app's own")?;
     let by_call = client(h.pg, 101, "by_call").await?;
     text(&by_call, "SELECT set_config('app.tenant', '6', false)").await?;
+    let by_value = client(h.pg, 101, "by_value").await?;
+    let sql = "SELECT set_config('app.tenant', '4', false)";
+    let query = "SELECT query_to_xml($1, true, true, '')::text";
+    by_value.query_one(query, &[&sql]).await.map_err(err("a text that comes as a value"))?;
     let quiet = client(h.pg, 101, "quiet").await?;
     text(&quiet, "SELECT set_config('app.tenant', '7', true)").await?;
 
     let app = &shared.apps[0].name;
-    only(&env.pg, app, &["by_call", "set"]).await?;
+    only(&env.pg, app, &["by_call", "by_value", "set"]).await?;
     for (n, c) in callers.iter().enumerate() {
         only(&env.pg, &shared.apps[n + 1].name, &["caller"]).await?;
         ensure(text(c, "SHOW app.tenant").await? == "8", format!("a session of app {} lost its setting", n + 1))?;
     }
     ensure(text(&set, "SHOW app.tenant").await? == "5", "a session lost what it had SET")?;
     ensure(text(&by_call, "SHOW app.tenant").await? == "6", "a session lost what it had set by a call")?;
+    ensure(text(&by_value, "SHOW app.tenant").await? == "4", "a session lost what a value of its own had set")?;
 
     // A function that comes, is called by another session, and is gone before anybody looks.
     let maker = client(h.pg, 101, "maker").await?;
@@ -137,9 +142,9 @@ pub async fn an_apps_own_setting_is_never_lost(env: Arc<Env>) -> TestResult {
     ensure(text(&quiet, "SELECT enter('9')").await? == "9", "the function")?;
     run(&maker, "DROP FUNCTION enter(text)").await?;
     drop(maker);
-    only(&env.pg, app, &["by_call", "quiet", "set"]).await?;
+    only(&env.pg, app, &["by_call", "by_value", "quiet", "set"]).await?;
     ensure(text(&quiet, "SHOW app.tenant").await? == "9", "a session lost what a function had set")?;
-    drop((set, by_call, quiet, callers));
+    drop((set, by_call, by_value, quiet, callers));
     done(&env, h).await
 }
 
