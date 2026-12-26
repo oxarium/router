@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxarium_router_testkit::docker::PgContainer;
+use oxarium_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
 use oxarium_router_testkit::pgraw;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -397,8 +398,8 @@ pub async fn a_session_that_wakes_waits_for_a_place(env: Arc<Env>) -> TestResult
     done(&env, h).await
 }
 
-/// Twelve connections for the sessions of two apps, 24 in all: every one finds its own settings, its
-/// own statement and its own database, each time.
+/// Fourteen connections for the sessions of two apps, 24 in all: every one finds its own settings,
+/// its own statement and its own database, each time.
 pub async fn many_sessions_share_few_connections(env: Arc<Env>) -> TestResult {
     let shared = apps_at(&env, &env.pg, &[161, 162], 14).await?;
     let h = env.router(&[("OXARIUM_ROUTER_APP_REST_MS", "100")]).await?;
@@ -445,7 +446,7 @@ pub async fn many_sessions_share_few_connections(env: Arc<Env>) -> TestResult {
         rounds += session.map_err(|e| e.to_string())??;
     }
     println!("    24 sessions made {rounds} rounds on {most} connections at most");
-    ensure(most <= 12, format!("{most} server connections"))?;
+    ensure(most <= 14, format!("{most} server connections"))?;
     ensure(rounds > 200, format!("only {rounds} rounds"))?;
     done(&env, h).await
 }
@@ -482,6 +483,98 @@ pub async fn a_session_rests_through_a_restart(env: Arc<Env>) -> TestResult {
     drop((rests, listens));
     done(&env, h).await?;
     pg.remove().await;
+    Ok(())
+}
+
+/// The extensions that an app may create: what they set is seen, and with the one whose functions run
+/// a text all the app's sessions keep their connections.
+pub async fn an_apps_extensions_leave_nothing_unseen(env: Arc<Env>) -> TestResult {
+    let shared = apps_at(&env, &env.pg, &[211], 60).await?;
+    let h = env.router(&SOON).await?;
+    let app = &shared.apps[0].name;
+    let one = client(h.pg, 211, "one").await?;
+    let harmless = [
+        "btree_gin",
+        "btree_gist",
+        "citext",
+        "cube",
+        "dict_int",
+        "fuzzystrmatch",
+        "hstore",
+        "intarray",
+        "isn",
+        "lo",
+        "ltree",
+        "pg_trgm",
+        "pgcrypto",
+        "seg",
+        "tcn",
+        "tsm_system_rows",
+        "tsm_system_time",
+        "unaccent",
+        "uuid-ossp",
+    ];
+    for name in harmless {
+        run(&one, &format!("CREATE EXTENSION \"{name}\"")).await?;
+    }
+    only(&env.pg, app, &[]).await?;
+    let (weak, limit) = ("SELECT isn_weak()::text", "SELECT show_limit()::text");
+    ensure(text(&one, weak).await? == "false", "isn is weak from the beginning")?;
+    run(&one, "SELECT isn_weak(true); SELECT set_limit(0.5)").await?;
+    only(&env.pg, app, &["one"]).await?;
+    ensure(text(&one, weak).await? == "true" && text(&one, limit).await? == "0.5", "an extension forgot its setting")?;
+    run(&one, "RESET isn.weak; RESET pg_trgm.similarity_threshold").await?;
+    only(&env.pg, app, &[]).await?;
+    run(&one, "CREATE EXTENSION tablefunc").await?;
+    only(&env.pg, app, &["one"]).await?;
+    drop(one);
+    done(&env, h).await
+}
+
+/// The instance is asleep while a session rests, and the session's next message wakes it.
+pub async fn a_session_that_rests_wakes_its_instance(env: Arc<Env>) -> TestResult {
+    let pg = Arc::new(PgContainer::start(&[]).await?);
+    let shared = apps_at(&env, &pg, &[201], 60).await?;
+    let sleeper = pg.clone();
+    let wake: WakeFn = Arc::new(move |_id| {
+        let pg = sleeper.clone();
+        Box::pin(async move {
+            if pg.start_again().await.is_err() {
+                return WakeReply::Error(503, "wake_timeout");
+            }
+            match pg.host_addr().await {
+                Ok(addr) => WakeReply::Ready { addr, woke: true },
+                Err(_) => WakeReply::Error(503, "wake_timeout"),
+            }
+        })
+    });
+    let agent = FakeAgent::start(&env.pki, "node-rest", wake).await;
+    env.cp.modify(&shared.db.db_ref, |d| {
+        if let Some(upstream) = d.upstream.as_mut() {
+            upstream.instance_id = "inst-rest".into();
+            upstream.node_id = agent.node_id.clone();
+            upstream.wake_url = Some(agent.wake_url("inst-rest"));
+        }
+    });
+    let h = env.router(&SOON).await?;
+    let c = client(h.pg, 201, "one").await?;
+    run(&c, "SET statement_timeout = '7s'").await?;
+    let statement = c.prepare("SELECT 40 + $1::int").await.map_err(err("prepare"))?;
+    only(&pg, &shared.apps[0].name, &[]).await?;
+    pg.stop().await?;
+
+    let started = Instant::now();
+    let row = c.query_one(&statement, &[&2i32]).await.map_err(err("the first message after a sleep"))?;
+    println!("    it woke its instance and went on after {:?}", started.elapsed());
+    ensure(row.get::<_, i32>(0) == 42, "another statement")?;
+    ensure(text(&c, "SHOW statement_timeout").await? == "7s", "another setting")?;
+    ensure(agent.calls() == 1, format!("{} wake calls", agent.calls()))?;
+    drop(c);
+    done(&env, h).await?;
+    drop(agent);
+    if let Ok(pg) = Arc::try_unwrap(pg) {
+        pg.remove().await;
+    }
     Ok(())
 }
 

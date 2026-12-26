@@ -113,6 +113,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         rest::a_session_that_wakes_waits_for_a_place,
         rest::many_sessions_share_few_connections,
         rest::a_session_rests_through_a_restart,
+        rest::an_apps_extensions_leave_nothing_unseen,
+        rest::a_session_that_rests_wakes_its_instance,
         rest::sessions_that_rest_count_for_an_apps_limit,
     ]
 }
