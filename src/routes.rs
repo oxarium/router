@@ -277,6 +277,9 @@ struct RawPreviousRole {
 struct RawLogin {
     user: String,
     role: String,
+    /// [`MAIN`] when it is left out.
+    #[serde(default)]
+    database: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     scram: RawScram,
@@ -343,10 +346,26 @@ pub fn valid_name(n: &str) -> bool {
 /// listener's trusted mode may use it.
 pub const PLATFORM_ROLE: &str = "platform";
 
-/// Roles a login (and so a tenant) may use: the database's own, a
+/// The database of every role but an app's.
+pub const MAIN: &str = "main";
+
+/// An app's role in the instance that the apps of a workspace share: `a_` and 8 random characters.
+/// Its database has the same name.
+pub fn is_app_role(r: &str) -> bool {
+    r.strip_prefix("a_")
+        .is_some_and(|name| name.len() == 8 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The one database that `role` opens.
+pub fn database_of(role: &str) -> &str {
+    if is_app_role(role) { role } else { MAIN }
+}
+
+/// Roles a login (and so a tenant) may use: the database's own, an app's, a
 /// project's role in a Workspace DB, and that project's preview login.
 fn valid_role(r: &str) -> bool {
     matches!(r, "app" | "migration" | "readonly")
+        || is_app_role(r)
         || r.strip_prefix("project_").is_some_and(|p| valid_ref(p) || p.strip_suffix("_preview").is_some_and(valid_ref))
 }
 
@@ -398,7 +417,7 @@ fn parse_wake_url(url: &str) -> Result<WakeTarget, RouteError> {
 }
 
 fn default_mode(user: &str, role: &str) -> PoolMode {
-    if user.starts_with("s_") || role == "migration" || role == "readonly" {
+    if user.starts_with("s_") || role == "migration" || role == "readonly" || is_app_role(role) {
         PoolMode::Session
     } else {
         PoolMode::Transaction
@@ -453,6 +472,9 @@ fn parse_database(raw: RawDatabase) -> Result<DbRoute, RouteError> {
         // the user name a client would type.
         if !valid_name(&l.user) || l.user == PLATFORM_ROLE || is_data_role(&l.user) || !valid_role(&l.role) {
             return Err(err("invalid login or role name"));
+        }
+        if l.database.as_deref().unwrap_or(MAIN) != database_of(&l.role) {
+            return Err(err("a login's database must be its role's"));
         }
         let mode = match l.mode.as_deref() {
             Some("transaction") => PoolMode::Transaction,
@@ -827,6 +849,36 @@ mod tests {
     }
 
     #[test]
+    fn an_apps_login_has_its_roles_database_and_no_other() {
+        let snapshot = |user: &str, role: &str, database: Option<&str>| {
+            let scram = serde_json::json!({ "iterations": 4096, "salt": BASE64.encode(b"0123456789abcdef"),
+                                             "stored_key": key_b64(4), "server_key": key_b64(5) });
+            let mut login = serde_json::json!({ "user": user, "role": role, "scram": scram });
+            if let Some(d) = database {
+                login["database"] = d.into();
+            }
+            let route = serde_json::json!({
+                "generation": 1,
+                "databases": [{ "ref": "k3x9p2m7q4r8tz", "status": "ready", "upstream": null,
+                    "pool": { "size": 5, "max_clients": 200 }, "logins": [login] }]
+            });
+            parse_snapshot(route.to_string().as_bytes()).unwrap().0
+        };
+        let snap = snapshot("a_7hq2m4xk", "a_7hq2m4xk", Some("a_7hq2m4xk"));
+        assert_eq!(snap.databases["k3x9p2m7q4r8tz"].logins["a_7hq2m4xk"].mode, PoolMode::Session);
+        assert_eq!(snapshot("app", "app", None).databases.len(), 1);
+        assert_eq!(snapshot("app", "app", Some("main")).databases.len(), 1);
+        for (role, database) in [
+            ("a_7hq2m4xk", None),
+            ("a_7hq2m4xk", Some("main")),
+            ("a_7hq2m4xk", Some("a_00000001")),
+            ("app", Some("a_7hq2m4xk")),
+        ] {
+            assert!(snapshot(role, role, database).databases.is_empty(), "{role} on {database:?}");
+        }
+    }
+
+    #[test]
     fn data_logins_are_upstream_only_and_need_pool_data() {
         let snapshot = |pool: serde_json::Value, logins: serde_json::Value| {
             serde_json::json!({
@@ -887,11 +939,17 @@ mod tests {
         assert!(!valid_role("project_k3x9p2m7q4r8tz_other"));
         assert!(!valid_role("postgres"));
         assert!(!valid_role("platform"));
+        assert!(valid_role("a_7hq2m4xk"));
+        for other in ["a_7hq2m4x", "a_7hq2m4xkk", "a_7hq2m4xK", "a_7hq2_4xk", "b_7hq2m4xk", "a_"] {
+            assert!(!valid_role(other), "{other}");
+        }
+        assert_eq!((database_of("a_7hq2m4xk"), database_of("app")), ("a_7hq2m4xk", "main"));
         assert!(valid_upstream_role("platform"));
         assert!(!valid_upstream_role("postgres"));
         assert!(valid_name("s_7hq2m4xk"));
         assert!(!valid_name("a.b"));
         assert_eq!(default_mode("s_x", "app"), PoolMode::Session);
+        assert_eq!(default_mode("a_7hq2m4xk", "a_7hq2m4xk"), PoolMode::Session);
         assert_eq!(default_mode("app", "app"), PoolMode::Transaction);
         assert_eq!(default_mode("project_k3x9p2m7q4r8tz", "project_k3x9p2m7q4r8tz"), PoolMode::Transaction);
         assert_eq!(

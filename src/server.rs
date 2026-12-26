@@ -192,8 +192,8 @@ async fn read_message(stream: &mut TcpStream, buf: &mut BytesMut) -> Result<(u8,
     }
 }
 
-/// Opens and authenticates a server connection as `role` on database
-/// `main`.
+/// Opens and authenticates a server connection as `role` on its database
+/// ([`crate::routes::database_of`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn connect(
     addr: SocketAddr,
@@ -230,7 +230,7 @@ async fn startup(
     creds: &RoleCreds,
     upstream_gen: u64,
 ) -> Result<Conn, ConnectError> {
-    let packet = startup::build_startup(&[("user", role), ("database", "main")]);
+    let packet = startup::build_startup(&[("user", role), ("database", crate::routes::database_of(role))]);
     match stream.write_all(&packet).await {
         Ok(()) => {}
         Err(e) if is_unreachable(&e) || e.kind() == std::io::ErrorKind::BrokenPipe => {

@@ -140,13 +140,18 @@ impl DbSpec {
                         "until": rfc3339(*until),
                     });
                 }
-                json!({
+                let mut login = json!({
                     "user": l.user,
                     "role": l.role,
                     "mode": l.mode,
                     "scram": scram,
                     "expires_at": l.expires_at.map(rfc3339),
-                })
+                });
+                // An app's role has a database of its own, every other one `main`.
+                if l.role.starts_with("a_") {
+                    login["database"] = json!(l.role);
+                }
+                login
             })
             .collect();
         let upstream = self.upstream.as_ref().map(|u| {
