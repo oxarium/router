@@ -802,6 +802,11 @@ impl DbPool {
         self.lock().upstream_gen == conn.upstream_gen
     }
 
+    /// The open sessions of `role`, with those that rest.
+    pub fn sessions_of(&self, role: &str) -> usize {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().filter(|s| *s.role == *role).count()
+    }
+
     fn kill_sessions(&self, mut pick: impl FnMut(&SessionEntry) -> Option<KillReason>) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
@@ -1542,6 +1547,7 @@ mod tests {
         }
         assert_eq!(ask(8), 1);
         assert!(first.asked_to_rest());
+        assert_eq!((pool.sessions_of("a_aaaaaaaa"), pool.sessions_of("app")), (2, 1), "one that rests counts");
         // At a stop those without a server connection go at their first quiet moment.
         assert_eq!(pool.leave_some(8, Duration::ZERO), 1);
         assert_eq!(second.killed(), Some(KillReason::Leaving));

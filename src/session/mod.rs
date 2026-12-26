@@ -701,6 +701,11 @@ async fn setup<C: ClientIo>(
         fatal(&mut io, &mut out, code, message).await;
         return None;
     }
+    if routes::is_app_role(&role) && pool.sessions_of(&role) > routes::APP_SESSIONS {
+        pool.stats.error();
+        fatal(&mut io, &mut out, "53300", &format!("too many connections for role \"{role}\"")).await;
+        return None;
+    }
     let cancel = router.cancels.register(scope);
     let label = login.as_ref().map(|l| l.user.as_str()).unwrap_or("console");
     tracing::debug!(db_ref = %pool.db_ref, login = label, role = %role, ?mode, %peer, "client connected");

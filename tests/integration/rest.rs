@@ -479,3 +479,34 @@ pub async fn a_session_rests_through_a_restart(env: Arc<Env>) -> TestResult {
     pg.remove().await;
     Ok(())
 }
+
+/// Sessions that rest count for an app's limit: one that forgets to close its own hears of it as it
+/// would from Postgres, and its neighbour notices nothing.
+pub async fn sessions_that_rest_count_for_an_apps_limit(env: Arc<Env>) -> TestResult {
+    let shared = apps_at(&env, &env.pg, &[181, 182], 60).await?;
+    let h = env.router(&SOON).await?;
+    let (router, app) = (h.pg, &shared.apps[0].name);
+    let mut open = Vec::new();
+    for _ in 0..10 {
+        let mut ten = JoinSet::new();
+        for _ in 0..10 {
+            ten.spawn(client(router, 181, "leak"));
+        }
+        while let Some(c) = ten.join_next().await {
+            open.push(c.map_err(|e| e.to_string())??);
+        }
+    }
+    only(&env.pg, app, &[]).await?;
+    let e = client(router, 181, "one more").await.err().ok_or("session 101 of an app")?;
+    let want = format!("one more: 53300: too many connections for role \"{app}\"");
+    ensure(e == want, format!("{e}, not {want}"))?;
+    client(router, 182, "neighbour").await?;
+    open.pop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client(router, 181, "after one left").await?;
+    for c in open.iter().step_by(9) {
+        run(c, "SELECT 1").await?;
+    }
+    drop(open);
+    done(&env, h).await
+}

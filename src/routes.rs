@@ -362,6 +362,11 @@ pub fn is_app_role(r: &str) -> bool {
         .is_some_and(|name| name.len() == 8 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
+/// Sessions of one app at most, with those that rest (crate::session): as many as Postgres lets
+/// its role have connections, so an app that forgets to close its own hears of it as it would
+/// from Postgres.
+pub const APP_SESSIONS: usize = 100;
+
 /// The one database that `role` opens.
 pub fn database_of(role: &str) -> &str {
     if is_app_role(role) { role } else { MAIN }
