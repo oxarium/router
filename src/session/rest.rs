@@ -815,6 +815,7 @@ async fn give_back<C: ClientIo>(
     cancel: &ClientCancel,
     ctl: &SessionCtl,
 ) -> Option<Ended> {
+    let since = Instant::now();
     // A cancel of the client's is for its own queries: from here on it reaches nobody.
     if let Some(target) = cancel.detach()
         && !target.quiesce(CANCEL_FENCE_TIMEOUT).await
@@ -842,7 +843,8 @@ async fn give_back<C: ClientIo>(
             return Some(Ended::Server);
         }
     };
-    tracing::debug!(db_ref = %pool.db_ref, statements = away.statements.len(), "a session rests");
+    let (statements, took_us) = (away.statements.len(), since.elapsed().as_micros() as u64);
+    tracing::debug!(db_ref = %pool.db_ref, role = %conn.role, statements, took_us, "a session rests");
     rest.away = Some(Box::new(away));
     let clean = matches!(run_internal(&mut conn, "DISCARD ALL").await, Ok(Ok(())));
     ctl.attached_gen.store(0, Ordering::Release);
@@ -938,6 +940,8 @@ pub(super) async fn wake<C: ClientIo>(
         rest.lost.extend(lost);
     }
     pool.stats.queue_wait.record(since.elapsed());
+    let (statements, took_us) = (away.statements.len(), since.elapsed().as_micros() as u64);
+    tracing::debug!(db_ref = %pool.db_ref, %role, statements, took_us, "a session goes on");
     // What the client has not heard yet, such as the version after an update of the instance.
     for (k, v) in conn.state.params.iter().filter(|(k, v)| away.reported.get(k) != Some(v)) {
         backend::put_parameter_status(&mut pump.cout, k.as_bytes(), v.as_bytes());
