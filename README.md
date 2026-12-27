@@ -7,8 +7,7 @@ clients with SCRAM-SHA-256, pools upstream connections (transaction or session m
 sleeping databases through the node agent, holds clients while a database is restored, and
 serves the console and CLI tunnels. The node agent runs it.
 
-**Status:** early development, version 0.1, with no release yet. APIs, configuration and the
-self-host layout may still change before 1.0.
+APIs, configuration and the self-host layout may still change before 1.0.
 
 Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)**: installation, documentation and issues.
 
