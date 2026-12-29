@@ -50,6 +50,7 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         pooling::session_clients_are_capped,
         pooling::prepared_statements_reprepared_on_another_server,
         pooling::statement_names_do_not_collide,
+        pooling::a_statement_without_a_name_is_never_another_clients,
         pooling::session_mode_discard_all,
         pooling::cancel_in_transaction_mode,
         pooling::cancel_in_session_mode,
