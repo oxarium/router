@@ -11,6 +11,12 @@
 //! * [`ClientStatements`]: client name → statement definition.
 //! * [`ServerStatements`]: statements present on one server connection, with
 //!   LRU eviction (statements used by the current batch are never evicted).
+//!
+//! The statement without a name is one per connection, and most drivers bind it in the batch
+//! that makes it. Some do not (lib/pq, pg8000, sqlx without its cache): they end the batch to
+//! learn the parameters' types, and bind it in the next one, which may run on another server
+//! connection, where another client has left a statement of its own. So the router knows whose
+//! is there ([`Unnamed`]), and makes the client's again where it is not.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -246,6 +252,48 @@ impl ClientStatements {
         self.map.clear();
         self.bytes = 0;
         self.longest = 0;
+    }
+}
+
+/// Which statement without a name: the number of its session, and how many that one had made.
+pub type UnnamedId = (u64, u64);
+
+/// A client's statement without a name.
+#[derive(Debug, Default)]
+pub struct Unnamed {
+    session: u64,
+    made: u64,
+    /// It has one: no text and no `Close` has ended it.
+    is: bool,
+    /// For a server connection that does not have it. A statement that is bound in its own batch
+    /// needs none.
+    copy: Option<Arc<StmtDef>>,
+}
+
+impl Unnamed {
+    pub fn of(session: u64) -> Self {
+        Self { session, ..Self::default() }
+    }
+
+    /// The client makes a new one.
+    pub fn new_one(&mut self, copy: Option<Arc<StmtDef>>) -> UnnamedId {
+        self.made += 1;
+        self.is = true;
+        self.copy = copy;
+        (self.session, self.made)
+    }
+
+    pub fn id(&self) -> Option<UnnamedId> {
+        self.is.then_some((self.session, self.made))
+    }
+
+    pub fn copy(&self) -> Option<&Arc<StmtDef>> {
+        self.copy.as_ref()
+    }
+
+    pub fn ends(&mut self) {
+        self.is = false;
+        self.copy = None;
     }
 }
 

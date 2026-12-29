@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::cancel::CancelTarget;
 use crate::params::ParamMap;
-use crate::prepared::ServerStatements;
+use crate::prepared::{ServerStatements, UnnamedId};
 use crate::protocol::backend::{self, Auth, ErrorFields};
 use crate::protocol::{self, frontend, startup};
 use crate::routes::RoleCreds;
@@ -74,6 +74,8 @@ pub struct ServerState {
     /// tracked parameters' bookkeeping): the connection must be reset
     /// before another client uses it.
     pub session_dirty: bool,
+    /// Transaction mode: whose statement without a name is on it. `None`: nobody's that the router knows of.
+    pub unnamed: Option<UnnamedId>,
 }
 
 /// An authenticated server connection.
@@ -346,6 +348,7 @@ async fn startup(
                         wbuf: BytesMut::new(),
                         queue: EmptyQueue::default(),
                         session_dirty: false,
+                        unnamed: None,
                     },
                     last_used: Instant::now(),
                     rbuf: BytesMut::new(),

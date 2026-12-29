@@ -457,7 +457,7 @@ impl Rest {
             Unnamed::Def(def) => return Some(def.clone()),
             Unnamed::Text(types_at) => {
                 let (query, types) = self.kept.split_at_checked(*types_at)?;
-                self.store.definition(query, types)?
+                self.store.definition(query, types, b"")?
             }
         };
         self.forget();
@@ -574,8 +574,8 @@ impl DefinitionStore {
     }
 
     /// The database's copy of a statement of a session's own. `None`: no memory for it.
-    fn definition(&self, query: &[u8], param_types: &[u8]) -> Option<Arc<StmtDef>> {
-        let id = statement_id(query, param_types, b"");
+    pub(super) fn definition(&self, query: &[u8], param_types: &[u8], search_path: &[u8]) -> Option<Arc<StmtDef>> {
+        let id = statement_id(query, param_types, search_path);
         if let Some(def) = self.definitions.get(&id) {
             return Some(def);
         }
@@ -622,7 +622,7 @@ impl Left {
             }
             b"setting" => self.settings.push((text(name)?, text(value)?)),
             b"statement" => {
-                let def = store.definition(value, &param_types(types).ok()?)?;
+                let def = store.definition(value, &param_types(types).ok()?, b"")?;
                 self.statements.push(Kept { name: name.into(), def, shape: 0 });
             }
             _ => return None,

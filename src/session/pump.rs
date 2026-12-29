@@ -26,7 +26,7 @@ use crate::budget::{Budget, Share, Source};
 use crate::pool::{KillReason, SessionCtl};
 use crate::prepared::{Definitions, StmtDef, statement_id};
 use crate::protocol::backend::{self, ErrorFields};
-use crate::protocol::frontend::{self, parse_parse, parse_target};
+use crate::protocol::frontend::{self, parse_bind_head, parse_parse, parse_target};
 use crate::protocol::{ProtocolError, read_header};
 use crate::routes::PoolMode;
 use crate::server::{Conn, READ_BUFFER, ServerState};
@@ -96,6 +96,32 @@ fn bind_names_len(body: &[u8]) -> Option<usize> {
     let first = body.iter().position(|&b| b == 0)?;
     let second = body[first + 1..].iter().position(|&b| b == 0)?;
     Some(first + 1 + second + 1)
+}
+
+/// The longest statement without a name of which the router keeps a copy (transaction mode).
+const COPIED_AT_MOST: usize = 16 << 10;
+
+/// Whether the statement without a name that a `Parse` has just made is bound in the same batch, as
+/// far as that has come (`behind`).
+fn bound_in_its_batch(mut behind: &[u8]) -> bool {
+    while let [tag, a, b, c, d, body @ ..] = behind {
+        match *tag {
+            frontend::BIND => {
+                if bind_names_len(body)
+                    .and_then(|names| parse_bind_head(&body[..names]).ok())
+                    .is_none_or(|head| head.statement.is_empty())
+                {
+                    return true;
+                }
+            }
+            frontend::SYNC | frontend::QUERY | frontend::PARSE => return false,
+            _ => {}
+        }
+        let body_len = (u32::from_be_bytes([*a, *b, *c, *d]) as usize).saturating_sub(4);
+        let Some(next) = body.get(body_len..) else { return false };
+        behind = next;
+    }
+    false
 }
 
 /// Responses a client may have owed to it at once: past this the router stops processing what
@@ -668,6 +694,25 @@ impl<C: ClientIo> Pump<C> {
         }
     }
 
+    /// Whether this `Parse` makes a statement without a name that its batch does not bind. In
+    /// transaction mode the client's next batch may then run where another one is.
+    fn unnamed_alone(&self, tag: u8, total: usize) -> bool {
+        tag == frontend::PARSE
+            && self.cs.rewrite
+            && self.cin.get(5) == Some(&0)
+            && !self.tracker.skipping()
+            && !bound_in_its_batch(&self.cin[total..])
+    }
+
+    /// A copy of that statement, for another server connection: `None` when it is too long, or
+    /// there is no memory for it.
+    fn copy_of_unnamed(&self, body: &[u8]) -> Result<Option<Arc<StmtDef>>, PumpError> {
+        let p = parse_parse(body).map_err(PumpError::Client)?;
+        let fits = p.query.len() + p.param_types.len() <= COPIED_AT_MOST;
+        let store = self.definitions.as_deref().filter(|_| fits);
+        Ok(store.and_then(|s| s.definition(p.query, p.param_types, self.cs.search_path())))
+    }
+
     fn process_client(&mut self) -> Result<Option<Event>, PumpError> {
         loop {
             if self.c_stream_left > 0 {
@@ -790,7 +835,9 @@ impl<C: ClientIo> Pump<C> {
                         if t.kind != b'S' {
                             return Ok(Some(Event::NeedServer));
                         }
-                        if !t.name.is_empty() {
+                        if t.name.is_empty() {
+                            self.cs.unnamed.ends();
+                        } else {
                             let name = super::tracker::statement_name(t.name).to_vec();
                             self.cs.statements.remove(&name);
                         }
@@ -839,7 +886,7 @@ impl<C: ClientIo> Pump<C> {
                         rest.streams(h.tag);
                         rest.passes(&self.cin[5..], escapes(&s.state));
                     }
-                    self.tracker.on_client_streamed(h.tag)?;
+                    self.tracker.on_client_streamed(h.tag, &mut self.cs, &mut s.state)?;
                     let n = self.cin.len();
                     s.state.wbuf.extend_from_slice(&self.cin);
                     self.cin.clear();
@@ -869,6 +916,9 @@ impl<C: ClientIo> Pump<C> {
                 Ok(def) => def,
                 Err(bytes) => return Ok(Some(Event::NeedDefinitionBudget(bytes))),
             };
+            let alone = self.unnamed_alone(h.tag, total);
+            let def = if alone { self.copy_of_unnamed(&self.cin[5..total])? } else { def };
+            let copied = def.is_some();
             let Some(s) = self.server.as_mut() else { return Ok(None) };
             // What the server skips leaves nothing there.
             if let Some(rest) = self.rest.as_mut().filter(|_| !self.tracker.skipping()) {
@@ -876,6 +926,9 @@ impl<C: ClientIo> Pump<C> {
             }
             // Read where it is: taking it out of the buffer would make both share a counted one.
             self.tracker.on_client_with(h.tag, &self.cin[..total], def, &mut self.cs, &mut s.state, &mut self.cout)?;
+            if alone && !copied {
+                self.tracker.stays_until_bound();
+            }
             self.cin.advance(total);
             // The message's share stays until what it became is written out (or dropped): the
             // definition has its own by now.
@@ -985,5 +1038,53 @@ impl<C: ClientIo> Pump<C> {
             // FREE stays behind without one).
             && self.cout.len() < FREE
             && self.server.as_ref().is_some_and(|s| s.rbuf.is_empty() && s.state.wbuf.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bound_in_its_batch;
+    use crate::protocol::{frontend, put_cstr, put_message};
+    use bytes::{BufMut, BytesMut};
+
+    #[test]
+    fn a_batch_binds_its_statement_or_does_not() {
+        let put = |all: &mut BytesMut, tag: u8| match tag {
+            frontend::DESCRIBE => frontend::put_target(all, tag, b'S', b""),
+            frontend::PARSE => frontend::put_parse(all, b"", b"select 1", &[0, 0]),
+            frontend::BIND => put_message(all, tag, |b| {
+                put_cstr(b, b"");
+                put_cstr(b, b"");
+                b.put_slice(&[0; 6]);
+            }),
+            // One of another name.
+            b'b' => put_message(all, frontend::BIND, |b| {
+                put_cstr(b, b"");
+                put_cstr(b, b"s1");
+                b.put_slice(&[0; 6]);
+            }),
+            _ => put_message(all, tag, |_| {}),
+        };
+        for (behind, bound) in [
+            ("", false),
+            ("B", true),
+            ("DBES", true),
+            ("DS", false),
+            ("DSB", false),
+            ("bB", true),
+            ("bS", false),
+            ("P", false),
+        ] {
+            let mut all = BytesMut::new();
+            behind.bytes().for_each(|tag| put(&mut all, tag));
+            assert_eq!(bound_in_its_batch(&all), bound, "{behind:?}");
+        }
+        // As far as it has come.
+        let mut all = BytesMut::new();
+        put(&mut all, frontend::DESCRIBE);
+        put(&mut all, frontend::BIND);
+        let (describe, bind) = all.split_at(7);
+        assert!(!bound_in_its_batch(describe) && !bound_in_its_batch(&all[..5]));
+        assert!(bound_in_its_batch(&[describe, &bind[..7]].concat()));
     }
 }

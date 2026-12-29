@@ -4,9 +4,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use oxarium_router_testkit::pgraw;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio_postgres::NoTls;
 
-use crate::harness::{Env, TestResult, backend_pid, connect_config, ensure, err, sqlstate, user};
+use crate::harness::{Env, RouterHandle, TestResult, backend_pid, connect_config, ensure, err, sqlstate, user};
+use crate::rest::unnamed;
 
 pub async fn transaction_pooling_many_clients(env: Arc<Env>) -> TestResult {
     let (db, pw) = env.database(3);
@@ -199,6 +203,79 @@ pub async fn statement_names_do_not_collide(env: Arc<Env>) -> TestResult {
     ensure(sqlstate(&e) == "42601", sqlstate(&e))?;
     let y: String = b.query_one(&sb, &[]).await.map_err(err("b after a's errors"))?.get(0);
     ensure(y == "b", "b after errors")?;
+    h.stop().await;
+    Ok(())
+}
+
+/// A client that speaks the protocol by hand.
+async fn by_hand(h: &RouterHandle, db: &oxarium_router_testkit::routes::DbSpec) -> Result<TcpStream, String> {
+    let keys = &db.logins.iter().find(|l| l.user == "app").ok_or("app login")?.keys;
+    let mut raw = TcpStream::connect(h.pg).await.map_err(err("connect"))?;
+    raw.set_nodelay(true).map_err(err("nodelay"))?;
+    pgraw::login(&mut raw, &user("app", db), keys).await?;
+    Ok(raw)
+}
+
+/// Makes a statement without a name and ends the batch, to learn the types first.
+async fn prepare_unnamed(raw: &mut TcpStream, query: &str) -> TestResult {
+    let ask = [pgraw::parse("", query), pgraw::message(b'D', b"S\0"), pgraw::message(b'S', &[])];
+    raw.write_all(&ask.concat()).await.map_err(err("write"))?;
+    match pgraw::until_ready(raw, Duration::from_secs(5)).await? {
+        None => Ok(()),
+        Some(code) => Err(format!("prepare: {code}")),
+    }
+}
+
+/// lib/pq, pg8000 and others prepare without a name, end the batch to learn the types, and bind in
+/// the next one. What another client does on the server connection meanwhile is not theirs.
+pub async fn a_statement_without_a_name_is_never_another_clients(env: Arc<Env>) -> TestResult {
+    let ((db, _), (busy, _)) = (env.database(1), env.database(3));
+    env.cp.add(db.clone());
+    env.cp.add(busy.clone());
+    let h = env.router(&[]).await?;
+    let (mut a, mut b) = (by_hand(&h, &db).await?, by_hand(&h, &db).await?);
+    for _ in 0..3 {
+        prepare_unnamed(&mut a, "SELECT 100 + $1::int").await?;
+        prepare_unnamed(&mut b, "SELECT 200 + $1::int").await?;
+        for n in 1..3 {
+            let said = (unnamed(&mut a, n).await?, unnamed(&mut b, n).await?);
+            ensure(said == ((100 + n).to_string(), (200 + n).to_string()), format!("{n}: {said:?}"))?;
+        }
+    }
+    // A text ends the client's own. It does not get the other one's instead.
+    a.write_all(&pgraw::message(b'Q', b"SELECT 1\0")).await.map_err(err("write"))?;
+    ensure(pgraw::until_ready(&mut a, Duration::from_secs(5)).await?.is_none(), "a text")?;
+    prepare_unnamed(&mut b, "SELECT 300 + $1::int").await?;
+    let said = unnamed(&mut a, 1).await?;
+    ensure(said == "26000", format!("ended by a text, and yet: {said}"))?;
+    ensure(unnamed(&mut b, 1).await? == "301", "the other client's own")?;
+
+    // One too long for a copy keeps the only connection until it is bound.
+    prepare_unnamed(&mut a, &format!("SELECT 400 + $1::int /* {} */", "x".repeat(20 << 10))).await?;
+    let ((), said) = tokio::try_join!(prepare_unnamed(&mut b, "SELECT 500 + $1::int"), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        unnamed(&mut a, 1).await
+    })?;
+    ensure(said == "401" && unnamed(&mut b, 1).await? == "501", format!("a long one: {said}"))?;
+    drop((a, b));
+
+    // Many at once on three connections.
+    let mut tasks = Vec::new();
+    for client in 0..12 {
+        let mut raw = by_hand(&h, &busy).await?;
+        tasks.push(tokio::spawn(async move {
+            for round in 0..100 {
+                let base = client * 1000 + round;
+                prepare_unnamed(&mut raw, &format!("SELECT {base} + $1::int")).await?;
+                let said = unnamed(&mut raw, 1).await?;
+                ensure(said == (base + 1).to_string(), format!("client {client}, round {round}: {said}"))?;
+            }
+            Ok::<_, String>(())
+        }));
+    }
+    for t in tasks {
+        t.await.map_err(|e| e.to_string())??;
+    }
     h.stop().await;
     Ok(())
 }

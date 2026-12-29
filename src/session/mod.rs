@@ -32,7 +32,7 @@ use crate::budget::Source;
 use crate::cancel::Scope;
 use crate::params::{self, ParamMap};
 use crate::pool::{AcquireError, Asked, DbPool, KillReason, Outside, SESSION_WAIT, SessionCtl};
-use crate::prepared::ClientStatements;
+use crate::prepared::{ClientStatements, Unnamed};
 use crate::protocol::backend::{self, ErrorFields, Severity};
 use crate::protocol::frontend;
 use crate::protocol::startup::{self, Startup, StartupPacket};
@@ -459,6 +459,7 @@ fn classify_params(startup: &Startup, mode: PoolMode) -> Result<ClientParams, (&
 async fn run_internal(conn: &mut ServerConn, sql: &str) -> Result<Result<(), ErrorFields>, ()> {
     let mut out = BytesMut::new();
     frontend::put_query(&mut out, sql);
+    conn.state.unnamed = None;
     let fut = async {
         conn.stream.write_all(&out).await.map_err(|_| ())?;
         let mut first_error = None;
@@ -712,6 +713,7 @@ async fn setup<C: ClientIo>(
 
     let mut cs = ClientState {
         statements: ClientStatements::default(),
+        unnamed: Unnamed::of(session_id),
         wanted: ParamMap::default(),
         rewrite: mode == PoolMode::Transaction,
         max_statements: router.config.prepared_per_client,
@@ -966,6 +968,7 @@ async fn run<C: ClientIo>(
                         pump.attached_at = Some(at);
                         if let Some(sql) = params::sync_statement(&pump.cs.wanted, &conn.state.params) {
                             frontend::put_query(&mut conn.state.wbuf, &sql);
+                            conn.state.unnamed = None;
                             ctl.attached_gen.store(conn.upstream_gen, Ordering::Release);
                             cancel.attach(conn.cancel.clone());
                             pump.attach(conn);

@@ -1099,6 +1099,8 @@ impl DbPool {
         conn.last_used = now;
         let was_session = std::mem::take(&mut conn.session);
         if was_session {
+            // Nobody has looked whose statement without a name that client left.
+            conn.state.unnamed = None;
             self.give_back_session_slot();
         }
         // To the first waiter that still waits, else to the idle ones. The waiter is woken after the

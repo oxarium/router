@@ -26,7 +26,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 
 use crate::params::{ParamMap, tracked_name};
-use crate::prepared::{ClientStatements, StmtDef, StmtId, server_name};
+use crate::prepared::{ClientStatements, StmtDef, StmtId, Unnamed, UnnamedId, server_name};
 use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_bind_head, parse_parse, parse_target, put_parse, put_target};
 use crate::protocol::{ProtocolError, put_cstr, put_message};
@@ -40,6 +40,12 @@ enum Expect {
         swallow: bool,
         server_undo: Option<StmtId>,
         client_undo: Option<ClientUndo>,
+    },
+    /// `ParseComplete` for the client's statement without a name (transaction mode). `swallow`: the
+    /// router made it again.
+    Unnamed {
+        swallow: bool,
+        id: UnnamedId,
     },
     Bind,
     /// `ParameterDescription`? then `RowDescription` or `NoData`.
@@ -76,6 +82,8 @@ struct ClientUndo {
 #[derive(Debug)]
 pub struct ClientState {
     pub statements: ClientStatements,
+    /// Transaction mode: its statement without a name.
+    pub unnamed: Unnamed,
     /// The client's tracked parameter values.
     pub wanted: ParamMap,
     /// Transaction mode: rename named statements per server connection.
@@ -143,6 +151,8 @@ pub struct Tracker {
     skip_until_sync: bool,
     copy_in: bool,
     copy_out: bool,
+    /// The client's statement without a name is not bound yet, and the router has no copy of it.
+    only_here: bool,
     /// The first error of an internal query, if any.
     pub internal_error: Option<ErrorFields>,
 }
@@ -178,6 +188,7 @@ impl Tracker {
             skip_until_sync: false,
             copy_in: false,
             copy_out: false,
+            only_here: false,
             internal_error: None,
         }
     }
@@ -191,10 +202,21 @@ impl Tracker {
         }
     }
 
-    /// No response owed, no batch open, no transaction, no COPY: the server
-    /// connection may serve another client.
+    /// No response owed, no batch open, no transaction, no COPY, and no statement that would be
+    /// lost: the server connection may serve another client.
     pub fn is_idle(&self) -> bool {
-        self.fifo.is_empty() && !self.in_extended && self.txn_status == b'I' && !self.copy_in && !self.copy_out
+        self.fifo.is_empty()
+            && !self.in_extended
+            && self.txn_status == b'I'
+            && !self.copy_in
+            && !self.copy_out
+            && !self.only_here
+    }
+
+    /// The statement without a name that the client has just made waits for its `Bind`, and there
+    /// is no memory for a copy: the server connection stays until then, as in a transaction.
+    pub fn stays_until_bound(&mut self) {
+        self.only_here = !self.skip_until_sync;
     }
 
     /// No response owed and no COPY: the connection's state is known and a
@@ -275,6 +297,34 @@ impl Tracker {
         self.fifo.push_back(Expect::Parse { swallow: true, server_undo: Some(def.id), client_undo: None });
     }
 
+    /// Makes sure that the statement without a name on the server is the client's own. Where the
+    /// client has none, the server has none either, and says so.
+    fn ensure_unnamed(&mut self, cs: &ClientState, srv: &mut ServerState) {
+        let id = cs.unnamed.id();
+        if id.is_some() && srv.unnamed == id {
+            return;
+        }
+        match (id, cs.unnamed.copy()) {
+            (Some(id), Some(def)) => {
+                put_parse(&mut srv.wbuf, b"", &def.query, &def.param_types);
+                self.fifo.push_back(Expect::Unnamed { swallow: true, id });
+                srv.unnamed = Some(id);
+            }
+            _ => {
+                put_target(&mut srv.wbuf, frontend::CLOSE, b'S', b"");
+                self.fifo.push_back(Expect::Close { swallow: true, evicted: None });
+                srv.unnamed = None;
+            }
+        }
+    }
+
+    /// A text or a `Close` ends the client's statement without a name.
+    fn unnamed_ends(&mut self, cs: &mut ClientState, srv: &mut ServerState) {
+        cs.unnamed.ends();
+        srv.unnamed = None;
+        self.only_here = false;
+    }
+
     /// Handles one complete client message (`msg` includes the header).
     pub fn on_client(
         &mut self,
@@ -288,7 +338,8 @@ impl Tracker {
     }
 
     /// [`Self::on_client`], with the database's copy of the definition a named `Parse` makes in
-    /// transaction mode (crate::prepared::Definitions); without one it gets its own.
+    /// transaction mode (crate::prepared::Definitions); without one it gets its own. For a `Parse`
+    /// without a name it is the copy for another server connection, if it needs one.
     pub fn on_client_with(
         &mut self,
         tag: u8,
@@ -310,6 +361,9 @@ impl Tracker {
                 srv.wbuf.extend_from_slice(msg);
                 self.fifo.push_back(Expect::Query);
                 srv.statements.new_batch();
+                if tag == frontend::QUERY {
+                    self.unnamed_ends(cs, srv);
+                }
             }
             frontend::SYNC => {
                 srv.wbuf.extend_from_slice(msg);
@@ -339,7 +393,13 @@ impl Tracker {
                     }
                     // Unnamed, session mode, or unknown to the router (the
                     // server answers "prepared statement does not exist").
-                    None => srv.wbuf.extend_from_slice(msg),
+                    None => {
+                        if cs.rewrite && head.statement.is_empty() {
+                            self.ensure_unnamed(cs, srv);
+                            self.only_here = false;
+                        }
+                        srv.wbuf.extend_from_slice(msg);
+                    }
                 }
                 self.fifo.push_back(Expect::Bind);
             }
@@ -356,7 +416,12 @@ impl Tracker {
                         self.ensure_prepared(def, srv, cs.max_server_statements);
                         put_target(&mut srv.wbuf, frontend::DESCRIBE, b'S', &def.server_name());
                     }
-                    None => srv.wbuf.extend_from_slice(msg),
+                    None => {
+                        if cs.rewrite && t.kind == b'S' && t.name.is_empty() {
+                            self.ensure_unnamed(cs, srv);
+                        }
+                        srv.wbuf.extend_from_slice(msg);
+                    }
                 }
                 self.fifo.push_back(Expect::Describe);
             }
@@ -370,6 +435,9 @@ impl Tracker {
                     let previous = cs.statements.remove(name);
                     self.push_synthetic(backend::CLOSE_COMPLETE, Some(ClientUndo { name: name.into(), previous }), out);
                 } else {
+                    if cs.rewrite && t.kind == b'S' {
+                        self.unnamed_ends(cs, srv);
+                    }
                     srv.wbuf.extend_from_slice(msg);
                     self.fifo.push_back(Expect::Close { swallow: false, evicted: None });
                 }
@@ -418,7 +486,13 @@ impl Tracker {
                 let name = def.server_name();
                 put_bind_head(&mut srv.wbuf, head.portal, &name, rest);
             }
-            None => put_bind_head(&mut srv.wbuf, head.portal, head.statement, rest),
+            None => {
+                if cs.rewrite && head.statement.is_empty() {
+                    self.ensure_unnamed(cs, srv);
+                    self.only_here = false;
+                }
+                put_bind_head(&mut srv.wbuf, head.portal, head.statement, rest);
+            }
         }
         self.fifo.push_back(Expect::Bind);
         Ok(())
@@ -426,12 +500,22 @@ impl Tracker {
 
     /// Accounts for a client message that is being streamed (only its
     /// header has been seen). Only types that need no rewriting stream.
-    pub fn on_client_streamed(&mut self, tag: u8) -> Result<(), TrackError> {
+    pub fn on_client_streamed(
+        &mut self,
+        tag: u8,
+        cs: &mut ClientState,
+        srv: &mut ServerState,
+    ) -> Result<(), TrackError> {
         if self.skip_until_sync {
             return Ok(());
         }
         match tag {
-            frontend::QUERY | frontend::FUNCTION_CALL => self.fifo.push_back(Expect::Query),
+            frontend::QUERY | frontend::FUNCTION_CALL => {
+                self.fifo.push_back(Expect::Query);
+                if tag == frontend::QUERY {
+                    self.unnamed_ends(cs, srv);
+                }
+            }
             frontend::PARSE => {
                 self.in_extended = true;
                 self.fifo.push_back(Expect::Parse { swallow: false, server_undo: None, client_undo: None });
@@ -457,9 +541,17 @@ impl Tracker {
     ) -> Result<(), TrackError> {
         let p = parse_parse(body)?;
         self.in_extended = true;
-        if !cs.rewrite || p.name.is_empty() {
+        if !cs.rewrite {
             srv.wbuf.extend_from_slice(msg);
             self.fifo.push_back(Expect::Parse { swallow: false, server_undo: None, client_undo: None });
+            return Ok(());
+        }
+        if p.name.is_empty() {
+            let id = cs.unnamed.new_one(def);
+            srv.wbuf.extend_from_slice(msg);
+            self.fifo.push_back(Expect::Unnamed { swallow: false, id });
+            srv.unnamed = Some(id);
+            self.only_here = false;
             return Ok(());
         }
         let name = statement_name(p.name);
@@ -503,6 +595,17 @@ impl Tracker {
                     }
                     if let Some(u) = client_undo {
                         cs.statements.restore(&u.name, u.previous);
+                    }
+                }
+                // Refused, or skipped: then the one before it is still there, and may be another
+                // client's. A newer one, of the next batch, stays.
+                Expect::Unnamed { swallow, id } => {
+                    if srv.unnamed == Some(id) {
+                        srv.unnamed = None;
+                    }
+                    if !swallow && cs.unnamed.id() == Some(id) {
+                        cs.unnamed.ends();
+                        self.only_here = false;
                     }
                 }
                 Expect::Synthetic { client_undo: Some(u), .. } => cs.statements.restore(&u.name, u.previous),
@@ -578,7 +681,7 @@ impl Tracker {
                 self.copy_out = false;
             }
             backend::PARSE_COMPLETE => match self.fifo.pop_front() {
-                Some(Expect::Parse { swallow, .. }) => {
+                Some(Expect::Parse { swallow, .. } | Expect::Unnamed { swallow, .. }) => {
                     if !swallow {
                         out.extend_from_slice(msg);
                     }

@@ -7,6 +7,7 @@ use crate::protocol::{backend, frontend, put_message};
 fn state(rewrite: bool) -> ClientState {
     ClientState {
         statements: ClientStatements::default(),
+        unnamed: Unnamed::default(),
         wanted: ParamMap::default(),
         rewrite,
         max_statements: 100,
@@ -302,18 +303,21 @@ fn error_restores_a_replaced_definition() {
 #[test]
 fn error_before_sync_skips_until_sync() {
     let mut h = Harness::new(true);
+    h.client(&parse_msg("", "select 1/0"));
     h.client(&bind_msg(""));
+    h.server(&empty(backend::PARSE_COMPLETE));
     h.server(&error());
     assert!(!h.t.is_idle());
     // The server now ignores everything until Sync: forwarded untouched.
     h.client(&parse_msg("x", "select 1"));
     h.client(&target_msg(frontend::CLOSE, b'S', "x"));
     assert!(h.cs.statements.is_empty());
-    assert_eq!(names(&h.take_wire()), vec![(b'B', String::new()), (b'P', "x".to_owned()), (b'C', "x".to_owned())]);
+    let sent = [(b'P', ""), (b'B', ""), (b'P', "x"), (b'C', "x")];
+    assert_eq!(names(&h.take_wire()), sent.map(|(tag, name)| (tag, name.to_owned())));
     h.client(&empty(frontend::SYNC));
     h.server(&ready(b'I'));
     assert!(h.t.is_idle());
-    assert_eq!(tags(&h.take_out()), vec![b'E', b'Z']);
+    assert_eq!(tags(&h.take_out()), vec![b'1', b'E', b'Z']);
 }
 
 #[test]
@@ -556,4 +560,148 @@ fn a_streamed_bind_is_rewritten_like_a_held_one() {
         assert_eq!(streamed, held, "rewrite {rewrite}, statement {stmt:?}");
         assert!(h.t.in_extended && h.t.owes_responses());
     }
+}
+
+impl Harness {
+    /// The client of session `n`.
+    fn session(n: u64) -> Self {
+        let mut h = Self::new(true);
+        h.cs.unnamed = Unnamed::of(n);
+        h
+    }
+
+    /// Makes a statement without a name and ends the batch, as a driver does that asks for its types
+    /// first. `copy`: the router keeps one, as there is memory.
+    fn makes_unnamed(&mut self, query: &str, copy: bool) {
+        let def = copy.then(|| Arc::new(StmtDef::new(query.as_bytes(), &[0, 0], b"")));
+        let m = parse_msg("", query);
+        self.t.on_client_with(m[0], &m, def, &mut self.cs, &mut self.srv, &mut self.out).unwrap();
+        self.client(&target_msg(frontend::DESCRIBE, b'S', ""));
+        self.client(&empty(frontend::SYNC));
+        assert_eq!(tags(&self.take_wire()), vec![b'P', b'D', b'S']);
+        self.server(&empty(backend::PARSE_COMPLETE));
+        self.server(&msg(backend::PARAMETER_DESCRIPTION, |b| b.put_i16(0)));
+        self.server(&empty(backend::NO_DATA));
+        self.server(&ready(b'I'));
+        assert_eq!(tags(&self.take_out()), vec![b'1', b't', b'n', b'Z']);
+    }
+
+    /// The server connection goes from one client to another.
+    fn takes_over(&mut self, from: &mut Self) {
+        std::mem::swap(&mut self.srv, &mut from.srv);
+        self.t = Tracker::new();
+    }
+
+    /// Binds the statement without a name: what the server gets for it.
+    fn binds_unnamed(&mut self) -> Vec<u8> {
+        self.client(&bind_msg(""));
+        self.client(&empty(frontend::SYNC));
+        self.take_wire().to_vec()
+    }
+}
+
+#[test]
+fn a_statement_without_a_name_is_made_again_where_another_client_was() {
+    let (mut a, mut b) = (Harness::session(1), Harness::session(2));
+    a.makes_unnamed("insert into t values ($1)", true);
+    assert!(a.t.is_idle(), "the connection may serve another client");
+    b.takes_over(&mut a);
+    b.makes_unnamed("select count(*) from t where x = $1", true);
+
+    a.takes_over(&mut b);
+    let wire = a.binds_unnamed();
+    assert_eq!(tags(&wire), vec![b'P', b'B', b'S']);
+    let len = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+    assert_eq!(parse_parse(&wire[5..1 + len]).unwrap().query, b"insert into t values ($1)");
+    a.server(&empty(backend::PARSE_COMPLETE));
+    a.server(&empty(backend::BIND_COMPLETE));
+    a.server(&ready(b'I'));
+    assert_eq!(tags(&a.take_out()), vec![b'2', b'Z'], "the client made it once");
+
+    // Nobody was there in between: it still is.
+    a.t = Tracker::new();
+    assert_eq!(tags(&a.binds_unnamed()), vec![b'B', b'S']);
+}
+
+#[test]
+fn a_statement_without_a_name_that_nobody_has_is_no_one_elses() {
+    let (mut a, mut b) = (Harness::session(1), Harness::session(2));
+    // Bound in its own batch, so there is no copy.
+    a.client(&parse_msg("", "delete from t where x = $1"));
+    a.client(&bind_msg(""));
+    a.client(&empty(frontend::SYNC));
+    assert_eq!(tags(&a.take_wire()), vec![b'P', b'B', b'S']);
+    a.server(&empty(backend::PARSE_COMPLETE));
+    a.server(&empty(backend::BIND_COMPLETE));
+    a.server(&ready(b'I'));
+    for (what, wire) in [
+        ("another client's", {
+            b.takes_over(&mut a);
+            b.binds_unnamed()
+        }),
+        ("its own, ended by a text", {
+            let mut c = Harness::session(3);
+            c.makes_unnamed("select $1", true);
+            c.client(&query("select 1"));
+            c.take_wire();
+            c.binds_unnamed()
+        }),
+        ("its own, closed", {
+            let mut c = Harness::session(3);
+            c.makes_unnamed("select $1", true);
+            c.client(&target_msg(frontend::CLOSE, b'S', ""));
+            c.take_wire();
+            c.binds_unnamed()
+        }),
+    ] {
+        assert_eq!(names(&wire)[..2], [(b'C', String::new()), (b'B', String::new())], "{what}");
+    }
+    // The server then says that there is none, in the order of things.
+    b.server(&empty(backend::CLOSE_COMPLETE));
+    b.server(&error());
+    b.server(&ready(b'I'));
+    assert_eq!(tags(&b.take_out()), vec![b'E', b'Z']);
+    assert!(b.t.is_idle());
+}
+
+#[test]
+fn a_refused_statement_without_a_name_leaves_none() {
+    let mut a = Harness::session(1);
+    a.makes_unnamed("select $1", true);
+    a.client(&parse_msg("", "selec"));
+    a.client(&bind_msg(""));
+    a.client(&empty(frontend::SYNC));
+    // The next batch has gone before the answer is here: its statement is not touched by it.
+    let next = Arc::new(StmtDef::new(b"select 2", &[0, 0], b""));
+    let m = parse_msg("", "select 2");
+    a.t.on_client_with(m[0], &m, Some(next), &mut a.cs, &mut a.srv, &mut a.out).unwrap();
+    a.server(&error());
+    a.server(&ready(b'I'));
+    a.take_wire();
+    assert_eq!(tags(&a.binds_unnamed()), vec![b'B', b'S']);
+
+    let mut c = Harness::session(2);
+    c.client(&parse_msg("", "selec"));
+    c.client(&empty(frontend::SYNC));
+    c.server(&error());
+    c.server(&ready(b'I'));
+    c.take_wire();
+    assert_eq!(tags(&c.binds_unnamed()), vec![b'C', b'B', b'S']);
+}
+
+#[test]
+fn a_statement_without_a_name_and_without_a_copy_keeps_the_connection() {
+    let mut a = Harness::session(1);
+    a.client(&parse_msg("", "select $1"));
+    a.t.stays_until_bound();
+    a.client(&empty(frontend::SYNC));
+    a.server(&empty(backend::PARSE_COMPLETE));
+    a.server(&ready(b'I'));
+    assert!(!a.t.is_idle());
+    assert!(a.t.is_quiescent(), "nothing is under way");
+    a.take_wire();
+    assert_eq!(tags(&a.binds_unnamed()), vec![b'B', b'S']);
+    a.server(&empty(backend::BIND_COMPLETE));
+    a.server(&ready(b'I'));
+    assert!(a.t.is_idle());
 }

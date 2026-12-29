@@ -150,7 +150,7 @@ pub async fn an_apps_own_setting_is_never_lost(env: Arc<Env>) -> TestResult {
 }
 
 /// Runs the statement without a name for `n`: its answer, or the code of an error.
-async fn unnamed(raw: &mut TcpStream, n: i32) -> Result<String, String> {
+pub async fn unnamed(raw: &mut TcpStream, n: i32) -> Result<String, String> {
     let ask = [pgraw::bind_head("", "", 4), n.to_be_bytes().to_vec(), pgraw::bind_tail(), pgraw::execute_sync()];
     raw.write_all(&ask.concat()).await.map_err(err("write"))?;
     let mut said = String::new();
