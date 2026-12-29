@@ -553,6 +553,41 @@ pub(super) async fn know_the_code(conn: &mut ServerConn, code: &Code) -> Result<
     Ok(())
 }
 
+/// What outlives a transaction although it belongs to the server connection. A row: there is some.
+const HOLDS: &str = "/* oxarium: whether this session holds a lock or listens */ SELECT 1 \
+    WHERE EXISTS (SELECT FROM pg_catalog.pg_locks \
+      WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()) \
+    OR EXISTS (SELECT FROM pg_catalog.pg_listening_channels())";
+
+/// A client in transaction mode may hold a lock of its session, or listen to a channel. If it does, it
+/// keeps the server connection, as a session, until it has given that back. `Some`: it has ended.
+pub async fn holds_on<C: ClientIo>(pool: &DbPool, pump: &mut Pump<C>) -> Option<Ended> {
+    let conn = pump.server.as_mut()?;
+    let mut ask = BytesMut::new();
+    put_own(&mut ask, HOLDS);
+    put_message(&mut ask, frontend::SYNC, |_| {});
+    let (busy, mut holds) = (conn.cancel.clone(), false);
+    let Ok(said) = in_time(&busy, answers(conn, &ask, &mut pump.cout, |_| holds = true)).await else {
+        fatal(&mut pump.client, &mut pump.cout, "08006", "server connection lost").await;
+        return Some(Ended::Server);
+    };
+    // Where Postgres did not say, it may.
+    if holds || said.error.is_some() {
+        if let Err(full) = pool.keep(conn).await {
+            let (code, message) = acquire_error(&full);
+            fatal(&mut pump.client, &mut pump.cout, &code, &message).await;
+            return Some(Ended::Error);
+        }
+        // No transaction of its own is measured or counted from here on.
+        (pump.attached_at, pump.traffic) = (None, None);
+        pump.tracker.holds_on = true;
+    } else {
+        pump.tracker.holds_on = false;
+    }
+    pump.tracker.unsure = false;
+    None
+}
+
 /// Waits for a question to Postgres on the connection of `busy` for [`LOOK_FOR`], then calls it
 /// off. `Err`: the connection is unusable.
 async fn in_time<T>(busy: &CancelTarget, asking: impl Future<Output = Result<T, ()>>) -> Result<T, ()> {

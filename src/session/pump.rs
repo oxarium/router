@@ -1031,6 +1031,7 @@ impl<C: ClientIo> Pump<C> {
     /// for a message is not released before the message is sent).
     fn should_release(&self) -> bool {
         self.mode == PoolMode::Transaction
+            && (!self.tracker.holds_on || self.tracker.unsure)
             && self.s_stream_left == 0
             && self.c_stream_left == 0
             && self.tracker.is_idle()

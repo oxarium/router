@@ -705,3 +705,39 @@ fn a_statement_without_a_name_and_without_a_copy_keeps_the_connection() {
     a.server(&ready(b'I'));
     assert!(a.t.is_idle());
 }
+
+#[test]
+fn what_outlives_a_transaction_is_asked_about() {
+    let mut h = Harness::new(true);
+    let unsure = |h: &mut Harness, sql: &str, tag: &str| {
+        h.client(&query(sql));
+        h.server(&command(tag));
+        h.server(&ready(b'I'));
+        std::mem::take(&mut h.t.unsure)
+    };
+    assert!(unsure(&mut h, "select pg_advisory_lock(1)", "SELECT 1"));
+    assert!(unsure(&mut h, "begin; listen news; commit", "LISTEN"));
+    // Without one there is nothing to give back: some drivers send these after every use.
+    for (sql, tag) in
+        [("select pg_advisory_unlock_all()", "SELECT 1"), ("unlisten *", "UNLISTEN"), ("select 1", "SELECT 1")]
+    {
+        assert!(!unsure(&mut h, sql, tag), "{sql}");
+        h.t.holds_on = true;
+        assert_eq!(unsure(&mut h, sql, tag), sql != "select 1", "{sql}");
+        h.t.holds_on = false;
+    }
+
+    // A statement takes the lock when it is bound, not when it is made.
+    for name in ["s", ""] {
+        h.client(&parse_msg(name, "select pg_advisory_lock($1)"));
+        h.client(&empty(frontend::SYNC));
+        assert!(!h.t.unsure);
+        h.client(&bind_msg(name));
+        assert!(std::mem::take(&mut h.t.unsure), "{name:?}");
+    }
+
+    // In session mode the connection is the client's anyway.
+    let mut h = Harness::new(false);
+    assert!(!unsure(&mut h, "select pg_advisory_lock(1)", "SELECT 1"));
+    assert!(!unsure(&mut h, "listen news", "LISTEN"));
+}

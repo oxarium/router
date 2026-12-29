@@ -1013,6 +1013,16 @@ impl DbPool {
         Ok(conn)
     }
 
+    /// The client of `conn`, in transaction mode, keeps it from now on: it counts as a session, as
+    /// in [`Self::acquire_session`].
+    pub async fn keep(&self, conn: &mut Conn) -> Result<(), AcquireError> {
+        if !conn.session {
+            self.take_session_slot(SESSION_WAIT).await?;
+            conn.session = true;
+        }
+        Ok(())
+    }
+
     /// Counts a session client against [`session_cap`], waiting up to
     /// `within` for a slot. Re-checks every 100 ms as well, so a grown pool
     /// (a new routes snapshot) is seen without a release.

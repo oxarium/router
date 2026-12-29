@@ -39,6 +39,7 @@ pub struct StmtDef {
     pub query: Box<[u8]>,
     /// Parameter-type block as sent in `Parse` (count word + OIDs).
     pub param_types: Box<[u8]>,
+    pub locks: Locks,
     /// What it takes ([`StmtDef::cost`]), from the database's budget for what stays
     /// (crate::budget), for as long as any client of the database has it.
     pub share: Option<Share>,
@@ -98,7 +99,8 @@ impl StmtDef {
     }
 
     pub fn with_id(id: StmtId, query: &[u8], param_types: &[u8], share: Option<Share>) -> Self {
-        Self { id, query: query.into(), param_types: param_types.into(), share, home: None }
+        let locks = Locks::of(query);
+        Self { id, query: query.into(), param_types: param_types.into(), locks, share, home: None }
     }
 
     /// What a definition of these texts takes (its share), as the allocator counts it.
@@ -255,6 +257,39 @@ impl ClientStatements {
     }
 }
 
+/// What a text does with the locks that Postgres keeps for a session (`pg_advisory_lock`). They
+/// outlive their transaction, and belong to the server connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Locks {
+    #[default]
+    None,
+    GivesBack,
+    Takes,
+}
+
+impl Locks {
+    /// By the names of Postgres's functions. A lock that a function of the database takes is not
+    /// seen.
+    pub fn of(query: &[u8]) -> Self {
+        let is = |at: usize, word: &[u8]| {
+            query.get(at..at + word.len()).is_some_and(|found| found.eq_ignore_ascii_case(word))
+        };
+        let mut found = Self::None;
+        for at in memchr::memchr_iter(b'_', query) {
+            if at < 8 || !is(at - 8, b"advisory") {
+                continue;
+            }
+            if is(at + 1, b"lock") {
+                return Self::Takes;
+            }
+            if is(at + 1, b"unlock") {
+                found = Self::GivesBack;
+            }
+        }
+        found
+    }
+}
+
 /// Which statement without a name: the number of its session, and how many that one had made.
 pub type UnnamedId = (u64, u64);
 
@@ -268,6 +303,7 @@ pub struct Unnamed {
     /// For a server connection that does not have it. A statement that is bound in its own batch
     /// needs none.
     copy: Option<Arc<StmtDef>>,
+    locks: Locks,
 }
 
 impl Unnamed {
@@ -276,10 +312,11 @@ impl Unnamed {
     }
 
     /// The client makes a new one.
-    pub fn new_one(&mut self, copy: Option<Arc<StmtDef>>) -> UnnamedId {
+    pub fn new_one(&mut self, copy: Option<Arc<StmtDef>>, locks: Locks) -> UnnamedId {
         self.made += 1;
         self.is = true;
         self.copy = copy;
+        self.locks = locks;
         (self.session, self.made)
     }
 
@@ -289,6 +326,10 @@ impl Unnamed {
 
     pub fn copy(&self) -> Option<&Arc<StmtDef>> {
         self.copy.as_ref()
+    }
+
+    pub fn locks(&self) -> Locks {
+        self.locks
     }
 
     pub fn ends(&mut self) {
@@ -362,6 +403,25 @@ impl ServerStatements {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_that_takes_a_lock_of_its_session_is_known() {
+        for (query, locks) in [
+            ("SELECT pg_advisory_lock($1)", Locks::Takes),
+            ("select PG_TRY_ADVISORY_LOCK(1, 2)", Locks::Takes),
+            ("SELECT pg_advisory_lock_shared(1)", Locks::Takes),
+            ("SELECT pg_advisory_unlock(1), pg_advisory_lock(2)", Locks::Takes),
+            ("SELECT pg_advisory_unlock_all()", Locks::GivesBack),
+            ("SELECT pg_advisory_unlock_shared(1) FROM a_b_c", Locks::GivesBack),
+            // They end with their transaction.
+            ("SELECT pg_advisory_xact_lock(1), pg_try_advisory_xact_lock_shared(2)", Locks::None),
+            ("SELECT created_at FROM advisory_board", Locks::None),
+            ("_ advisory_", Locks::None),
+            ("", Locks::None),
+        ] {
+            assert_eq!(Locks::of(query.as_bytes()), locks, "{query}");
+        }
+    }
 
     #[test]
     fn ids_depend_on_query_types_and_search_path() {

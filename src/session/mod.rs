@@ -990,6 +990,11 @@ async fn run<C: ClientIo>(
                     }
                 }
             }
+            Ok(Event::Release) if pump.tracker.unsure => {
+                if let Some(ended) = Box::pin(rest::holds_on(pool, pump)).await {
+                    return ended;
+                }
+            }
             Ok(Event::Release) => {
                 let Some(conn) = pump.finish() else { continue };
                 pump.traffic = None;
@@ -1255,7 +1260,7 @@ async fn cleanup<C: ClientIo>(
     if pump.tracker.txn_status != b'I' || needs_sync {
         steps.push("ROLLBACK");
     }
-    if pump.mode == PoolMode::Session {
+    if pump.mode == PoolMode::Session || pump.tracker.holds_on || pump.tracker.unsure {
         steps.push("DISCARD ALL");
     } else if conn.state.session_dirty {
         steps.push(RESET_SESSION);

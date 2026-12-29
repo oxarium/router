@@ -26,7 +26,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 
 use crate::params::{ParamMap, tracked_name};
-use crate::prepared::{ClientStatements, StmtDef, StmtId, Unnamed, UnnamedId, server_name};
+use crate::prepared::{ClientStatements, Locks, StmtDef, StmtId, Unnamed, UnnamedId, server_name};
 use crate::protocol::backend::{self, ErrorFields};
 use crate::protocol::frontend::{self, parse_bind_head, parse_parse, parse_target, put_parse, put_target};
 use crate::protocol::{ProtocolError, put_cstr, put_message};
@@ -153,6 +153,11 @@ pub struct Tracker {
     copy_out: bool,
     /// The client's statement without a name is not bound yet, and the router has no copy of it.
     only_here: bool,
+    /// Transaction mode: the client holds a lock of its session or listens to a channel, and
+    /// keeps the server connection that both belong to.
+    pub holds_on: bool,
+    /// Whether it does may have changed: Postgres is asked before the connection is given back.
+    pub unsure: bool,
     /// The first error of an internal query, if any.
     pub internal_error: Option<ErrorFields>,
 }
@@ -189,6 +194,8 @@ impl Tracker {
             copy_in: false,
             copy_out: false,
             only_here: false,
+            holds_on: false,
+            unsure: false,
             internal_error: None,
         }
     }
@@ -318,6 +325,17 @@ impl Tracker {
         }
     }
 
+    fn binds_unnamed(&mut self, cs: &ClientState, srv: &mut ServerState) {
+        self.ensure_unnamed(cs, srv);
+        self.only_here = false;
+        self.locks(cs.unnamed.locks());
+    }
+
+    /// What the client runs takes or gives back locks of its session.
+    fn locks(&mut self, locks: Locks) {
+        self.unsure |= locks == Locks::Takes || (self.holds_on && locks == Locks::GivesBack);
+    }
+
     /// A text or a `Close` ends the client's statement without a name.
     fn unnamed_ends(&mut self, cs: &mut ClientState, srv: &mut ServerState) {
         cs.unnamed.ends();
@@ -363,6 +381,9 @@ impl Tracker {
                 srv.statements.new_batch();
                 if tag == frontend::QUERY {
                     self.unnamed_ends(cs, srv);
+                    if cs.rewrite {
+                        self.locks(Locks::of(body));
+                    }
                 }
             }
             frontend::SYNC => {
@@ -384,6 +405,7 @@ impl Tracker {
                 match def {
                     Some(def) => {
                         self.ensure_prepared(def, srv, cs.max_server_statements);
+                        self.locks(def.locks);
                         let name = def.server_name();
                         put_message(&mut srv.wbuf, frontend::BIND, |b| {
                             put_cstr(b, head.portal);
@@ -395,8 +417,7 @@ impl Tracker {
                     // server answers "prepared statement does not exist").
                     None => {
                         if cs.rewrite && head.statement.is_empty() {
-                            self.ensure_unnamed(cs, srv);
-                            self.only_here = false;
+                            self.binds_unnamed(cs, srv);
                         }
                         srv.wbuf.extend_from_slice(msg);
                     }
@@ -483,13 +504,13 @@ impl Tracker {
         match def {
             Some(def) => {
                 self.ensure_prepared(def, srv, cs.max_server_statements);
+                self.locks(def.locks);
                 let name = def.server_name();
                 put_bind_head(&mut srv.wbuf, head.portal, &name, rest);
             }
             None => {
                 if cs.rewrite && head.statement.is_empty() {
-                    self.ensure_unnamed(cs, srv);
-                    self.only_here = false;
+                    self.binds_unnamed(cs, srv);
                 }
                 put_bind_head(&mut srv.wbuf, head.portal, head.statement, rest);
             }
@@ -547,7 +568,7 @@ impl Tracker {
             return Ok(());
         }
         if p.name.is_empty() {
-            let id = cs.unnamed.new_one(def);
+            let id = cs.unnamed.new_one(def, Locks::of(p.query));
             srv.wbuf.extend_from_slice(msg);
             self.fifo.push_back(Expect::Unnamed { swallow: false, id });
             srv.unnamed = Some(id);
@@ -737,6 +758,10 @@ impl Tracker {
                     }
                     if cmd == b"DISCARD ALL" {
                         srv.session_dirty = false;
+                    }
+                    if !internal && cs.rewrite {
+                        let ends = cmd == b"UNLISTEN" || cmd == b"DISCARD ALL";
+                        self.unsure |= cmd == b"LISTEN" || (self.holds_on && ends);
                     }
                 }
                 match self.fifo.front() {

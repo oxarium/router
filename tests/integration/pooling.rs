@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use oxarium_router_testkit::pgraw;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 
 use crate::harness::{Env, RouterHandle, TestResult, backend_pid, connect_config, ensure, err, sqlstate, user};
 use crate::rest::unnamed;
@@ -276,6 +276,92 @@ pub async fn a_statement_without_a_name_is_never_another_clients(env: Arc<Env>) 
     for t in tasks {
         t.await.map_err(|e| e.to_string())??;
     }
+    h.stop().await;
+    Ok(())
+}
+
+/// The answer to a question with yes or no.
+async fn yes(c: &Client, sql: &'static str) -> Result<bool, String> {
+    c.query_one(sql, &[]).await.map(|row| row.get(0)).map_err(err(sql))
+}
+
+/// A migration holds a lock of its session while others use the app (Prisma, golang-migrate, sqlx).
+/// It outlives its transaction, so its client keeps the server connection, and counts as a session.
+pub async fn a_client_that_holds_a_lock_keeps_its_connection(env: Arc<Env>) -> TestResult {
+    const TRY: &str = "SELECT pg_try_advisory_lock(7)";
+    const UNLOCK: &str = "SELECT pg_advisory_unlock(7)";
+    // One of three may be kept.
+    let (db, pw) = env.database(3);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        clients.push(h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?);
+    }
+    let [a, b, c] = clients.try_into().map_err(|_| "three clients")?;
+    for round in 0..3 {
+        // Prepared under a name: the text is not in the batch that runs it.
+        let lock = a.prepare("SELECT pg_try_advisory_lock($1::int8)").await.map_err(err("prepare"))?;
+        let got: bool = a.query_one(&lock, &[&7i64]).await.map(|row| row.get(0)).map_err(err("lock"))?;
+        ensure(got, format!("round {round}: the lock is still somebody's"))?;
+        let pid = backend_pid(&a).await?;
+        for _ in 0..5 {
+            let (one, two) = tokio::try_join!(yes(&b, TRY), yes(&c, TRY))?;
+            ensure(!one && !two, "another client has the lock too")?;
+            ensure(backend_pid(&a).await? == pid, "it lost its connection")?;
+        }
+        // Not with the transaction that asks, but with the lock.
+        a.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(8); COMMIT").await.map_err(err("transaction"))?;
+        ensure(!yes(&b, TRY).await?, "given back with a transaction")?;
+        ensure(yes(&a, UNLOCK).await?, "the lock was on another connection")?;
+        // Then the place is free as well, for whoever is next.
+        ensure(yes(&b, TRY).await? && yes(&b, UNLOCK).await?, "somebody still has it")?;
+    }
+
+    // A second one that would keep a connection hears that there is no place, and its lock goes.
+    ensure(yes(&a, TRY).await?, "the first")?;
+    let _ = b.simple_query("SELECT pg_advisory_lock(9)").await;
+    ensure(b.simple_query("SELECT 1").await.is_err(), "more connections are kept than may be")?;
+    let mut free = false;
+    for _ in 0..40 {
+        free = free || yes(&a, "SELECT pg_try_advisory_lock(9)").await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ensure(free, "the lock of the one that was refused")?;
+
+    // So do the locks of one that leaves, and what is kept is free again.
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ensure(yes(&c, "SELECT pg_try_advisory_lock(7) AND pg_try_advisory_lock(9)").await?, "a lock survived its client")?;
+    ensure(yes(&c, "SELECT count(*) = 2 FROM pg_locks WHERE locktype = 'advisory'").await?, "too many locks")?;
+    h.stop().await;
+    Ok(())
+}
+
+/// What is said on a channel comes to the client that listens, also while it is quiet.
+pub async fn a_client_that_listens_hears_what_is_said(env: Arc<Env>) -> TestResult {
+    let (db, pw) = env.database(3);
+    env.cp.add(db.clone());
+    let h = env.router(&[]).await?;
+    let c = h.connect(&user("app", &db), &pw["app"]).await.map_err(err("connect"))?;
+    let mut raw = by_hand(&h, &db).await?;
+    for (n, listen) in ["LISTEN news", "BEGIN; LISTEN news; COMMIT"].into_iter().enumerate() {
+        raw.write_all(&pgraw::message(b'Q', format!("{listen}\0").as_bytes())).await.map_err(err("write"))?;
+        ensure(pgraw::until_ready(&mut raw, Duration::from_secs(5)).await?.is_none(), listen)?;
+        // The others use every connection that they can get meanwhile.
+        for _ in 0..3 {
+            let said = format!("NOTIFY news, 'number {n}'");
+            c.batch_execute(&said).await.map_err(err("notify"))?;
+            let heard = tokio::time::timeout(Duration::from_secs(5), pgraw::read_message(&mut raw)).await;
+            let (tag, body) = heard.map_err(|_| "nothing was heard")??;
+            ensure(tag == b'A' && body.ends_with(format!("news\0number {n}\0").as_bytes()), "something else came")?;
+        }
+        raw.write_all(&pgraw::message(b'Q', b"UNLISTEN *\0")).await.map_err(err("write"))?;
+        ensure(pgraw::until_ready(&mut raw, Duration::from_secs(5)).await?.is_none(), "UNLISTEN")?;
+    }
+    // The place that it kept is free.
+    ensure(yes(&c, "SELECT pg_try_advisory_lock(1)").await?, "a lock")?;
+    ensure(yes(&c, "SELECT pg_advisory_unlock(1)").await?, "the place of the one that listened")?;
     h.stop().await;
     Ok(())
 }
