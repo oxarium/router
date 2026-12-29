@@ -32,13 +32,16 @@ pub mod sockopt;
 pub mod stats;
 pub mod tls;
 pub mod traffic;
+pub mod unchecked;
 pub mod wake;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 use crate::config::Config;
 use crate::router::Router;
@@ -46,6 +49,9 @@ use crate::router::Router;
 /// Bound listeners, so callers (and tests) know the actual addresses.
 pub struct Listeners {
     pub pg: TcpListener,
+    /// The `pg-tls` listener (`None` without an address for it), or its address while something else
+    /// on the server holds it: nobody's database waits for that.
+    pub pg_tls: Option<Result<TcpListener, SocketAddr>>,
     pub control: TcpListener,
     /// The `data` listener (`None` without an address for it).
     pub data: Option<TcpListener>,
@@ -57,6 +63,12 @@ pub struct Listeners {
 impl Listeners {
     pub async fn bind(config: &Config) -> std::io::Result<Self> {
         let pg = bind(config.pg_listen)?;
+        let pg_tls = config.pg_tls_listen.map(|addr| {
+            bind(addr).map_err(|e| {
+                tracing::warn!(error = %e, "no TLS for applications until the port is free");
+                addr
+            })
+        });
         let control = bind(config.control_listen)?;
         let data = config.data_listen.map(bind).transpose()?;
         let health = match bind_exclusive(config.health_listen) {
@@ -67,7 +79,7 @@ impl Listeners {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self { pg, control, data, health })
+        Ok(Self { pg, pg_tls, control, data, health })
     }
 
     /// The health listener's address (the configured one while it waits).
@@ -124,6 +136,36 @@ async fn bind_health_when_free(addr: SocketAddr, within: Duration) -> Option<Tcp
     }
 }
 
+/// How often the router looks whether the `pg-tls` port is free.
+const PG_TLS_AGAIN: Duration = Duration::from_secs(2);
+
+/// Runs the `pg-tls` listener, as soon as its port is there.
+async fn run_pg_tls(router: Arc<Router>, listener: Result<TcpListener, SocketAddr>) {
+    let acceptor = match unchecked::listener() {
+        Ok(config) => TlsAcceptor::from(config),
+        Err(e) => {
+            tracing::error!(error = %e, "no TLS for applications");
+            return;
+        }
+    };
+    let mut shutdown = router.subscribe_shutdown();
+    let listener = match listener {
+        Ok(listener) => listener,
+        Err(addr) => loop {
+            tokio::select! {
+                () = tokio::time::sleep(PG_TLS_AGAIN) => {}
+                _ = shutdown.changed() => return,
+            }
+            if let Ok(listener) = bind(addr) {
+                tracing::info!(%addr, "the port for TLS is free now");
+                break listener;
+            }
+        },
+    };
+    router.pg_tls_open.store(true, Ordering::Relaxed);
+    listener::run_pg(router, listener, Some(acceptor)).await;
+}
+
 /// Starts every task of a router and returns it. The listeners run until
 /// [`Router::begin_shutdown`].
 pub fn start(config: Config, listeners: Listeners) -> Arc<Router> {
@@ -137,7 +179,10 @@ pub fn start(config: Config, listeners: Listeners) -> Arc<Router> {
     background(&router, router.clone().run_reaper());
     background(&router, router.clone().run_expiry());
     background(&router, router.clone().run_pressure());
-    tokio::spawn(listener::run_pg(router.clone(), listeners.pg));
+    tokio::spawn(listener::run_pg(router.clone(), listeners.pg, None));
+    if let Some(pg_tls) = listeners.pg_tls {
+        tokio::spawn(run_pg_tls(router.clone(), pg_tls));
+    }
     tokio::spawn(listener::run_control(router.clone(), listeners.control));
     if let Some(data) = listeners.data {
         tokio::spawn(listener::run_data(router.clone(), data));

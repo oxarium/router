@@ -43,6 +43,8 @@ fn all_tests() -> Vec<(&'static str, TestFn)> {
         auth::enumeration_resistance,
         auth::unknown_database_and_options,
         auth::ssl_and_gss_requests_are_declined,
+        auth::code_that_insists_on_tls,
+        auth::tls_waits_until_its_port_is_free,
         auth::per_database_client_cap,
         pooling::transaction_pooling_many_clients,
         pooling::tracked_parameters_follow_the_client,

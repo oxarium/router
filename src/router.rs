@@ -1,7 +1,7 @@
 //! The shared router state and its background tasks.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -35,6 +35,8 @@ pub struct Router {
     pub connections: AtomicUsize,
     /// Connections on the `data` listener, counted apart (`max_data_connections`).
     pub data_connections: AtomicUsize,
+    /// Whether the `pg-tls` listener takes connections: something else on the server may hold its port.
+    pub pg_tls_open: AtomicBool,
     /// What memory is really used (crate::pressure).
     pub pressure: crate::pressure::Pressure,
     /// Client connections by address (crate::budget::Source), those that have one.
@@ -64,6 +66,7 @@ impl Router {
             stays: Budget::without_reserve(config.statement_budget_bytes),
             connections: AtomicUsize::new(0),
             data_connections: AtomicUsize::new(0),
+            pg_tls_open: AtomicBool::new(false),
             pressure: crate::pressure::Pressure::default(),
             connections_by_source: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),

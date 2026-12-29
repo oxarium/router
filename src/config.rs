@@ -22,6 +22,9 @@ pub struct Config {
 
     /// `pg` listener (Postgres wire, applications on the fleet).
     pub pg_listen: SocketAddr,
+    /// `pg-tls` listener: the same with TLS, for code that insists on it: the overlay address, port
+    /// 5433; `None` without one (a test that sets the `pg` listener by hand) unless set.
+    pub pg_tls_listen: Option<SocketAddr>,
     /// `control` listener (TLS 1.3 mTLS, the control plane only).
     pub control_listen: SocketAddr,
     /// `data` listener (TLS 1.3 mTLS, `oxa-data` only): the overlay address, port 7433; `None`
@@ -259,6 +262,8 @@ impl Config {
                 7432,
             ),
         };
+        let pg_tls_listen =
+            parse::<SocketAddr>(env, "OXARIUM_ROUTER_PG_TLS_LISTEN")?.or(overlay.map(|a| SocketAddr::new(a, 5433)));
         let data_listen =
             parse::<SocketAddr>(env, "OXARIUM_ROUTER_DATA_LISTEN")?.or(overlay.map(|a| SocketAddr::new(a, 7433)));
         let health_listen = parse::<SocketAddr>(env, "OXARIUM_ROUTER_HEALTH_LISTEN")?
@@ -324,6 +329,7 @@ impl Config {
             control_plane_url,
             identity_dir,
             pg_listen,
+            pg_tls_listen,
             control_listen,
             data_listen,
             health_listen,
@@ -402,6 +408,7 @@ mod tests {
         ];
         let c = Config::from_env(&env).unwrap();
         assert_eq!(c.pg_listen, "10.90.0.7:5432".parse().unwrap());
+        assert_eq!(c.pg_tls_listen, Some("10.90.0.7:5433".parse().unwrap()));
         assert_eq!(c.control_listen, "10.0.1.23:7432".parse().unwrap());
         assert_eq!(c.data_listen, Some("10.90.0.7:7433".parse().unwrap()), "on the overlay, also self-hosted");
         assert_eq!(c.health_listen, "127.0.0.1:9432".parse().unwrap());

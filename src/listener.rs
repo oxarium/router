@@ -1,5 +1,5 @@
-//! Accept loops for the `pg`, `control` and `data` listeners and the health
-//! endpoint.
+//! Accept loops for the `pg`, `pg-tls`, `control` and `data` listeners and the
+//! health endpoint.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,10 +10,12 @@ use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 use crate::budget::Source;
 use crate::preamble;
 use crate::protocol::backend::{self, Severity};
+use crate::protocol::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
 use crate::router::Router;
 use crate::session::{self, Entry};
 
@@ -73,7 +75,8 @@ async fn accept_backoff(e: &std::io::Error) {
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
-pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
+/// The `pg` listener, and with `tls` the one beside it for code that insists on TLS.
+pub async fn run_pg(router: Arc<Router>, listener: TcpListener, tls: Option<TlsAcceptor>) {
     let mut shutdown = router.subscribe_shutdown();
     loop {
         let (stream, peer) = tokio::select! {
@@ -99,7 +102,7 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
             tokio::spawn(refuse(stream));
             continue;
         };
-        let router = router.clone();
+        let (router, tls) = (router.clone(), tls.clone());
         tokio::spawn(async move {
             let _slot = slot;
             // A replacement accepts beside the old router before its first
@@ -107,8 +110,69 @@ pub async fn run_pg(router: Arc<Router>, listener: TcpListener) {
             if !router.routes.has_snapshot() {
                 router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
             }
-            session::serve(router, stream, peer, Entry::Pg, BytesMut::new()).await;
+            match tls {
+                None => session::serve(router, stream, peer, Entry::Pg, BytesMut::new()).await,
+                // Boxed: a client of the `pg` listener does not keep the room for it.
+                Some(acceptor) => Box::pin(pg_tls_connection(router, acceptor, stream, peer)).await,
+            }
         });
+    }
+}
+
+/// How a TLS handshake begins; a Postgres client's first packet begins with a 0.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// The packet that asks for encryption: its length and its code.
+const fn asks(code: u32) -> [u8; 8] {
+    let [a, b, c, d] = code.to_be_bytes();
+    [0, 0, 0, 8, a, b, c, d]
+}
+
+const ASKS_FOR_TLS: [u8; 8] = asks(SSL_REQUEST_CODE);
+const ASKS_FOR_GSSAPI: [u8; 8] = asks(GSSENC_REQUEST_CODE);
+
+/// Whether TLS comes next, after a client's question or without one (`sslnegotiation=direct`): `None`, or the
+/// first bytes of a client that does without it, as all may on this port too.
+async fn begins_without_tls(stream: &mut TcpStream) -> std::io::Result<Option<BytesMut>> {
+    for _ in 0..2 {
+        let mut first = [0u8];
+        if stream.peek(&mut first).await? == 1 && first[0] == TLS_HANDSHAKE {
+            return Ok(None);
+        }
+        // Not a byte more than the question: what somebody else has put behind it is no TLS and ends the
+        // handshake, instead of counting as said by the client (CVE-2021-23214).
+        let mut head = [0u8; 8];
+        stream.read_exact(&mut head).await?;
+        match head {
+            ASKS_FOR_TLS => {
+                stream.write_all(b"S").await?;
+                return Ok(None);
+            }
+            ASKS_FOR_GSSAPI => stream.write_all(b"N").await?,
+            _ => return Ok(Some(BytesMut::from(&head[..]))),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too many encryption requests"))
+}
+
+/// A connection with TLS, or as it came and what has been read of it.
+type Begun = Result<TlsStream<TcpStream>, (TcpStream, BytesMut)>;
+
+async fn begin_tls(acceptor: TlsAcceptor, mut stream: TcpStream) -> std::io::Result<Begun> {
+    if let Some(read) = begins_without_tls(&mut stream).await? {
+        return Ok(Err((stream, read)));
+    }
+    let mut tls = acceptor.accept(stream).await?;
+    tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
+    Ok(Ok(tls))
+}
+
+async fn pg_tls_connection(router: Arc<Router>, acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr) {
+    match tokio::time::timeout(router.config.auth_timeout, begin_tls(acceptor, stream)).await {
+        Ok(Ok(Ok(tls))) => session::serve(router, tls, peer, Entry::Pg, BytesMut::new()).await,
+        Ok(Ok(Err((stream, read)))) => session::serve(router, stream, peer, Entry::Pg, read).await,
+        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS with a client failed"),
+        Err(_) => tracing::debug!(%peer, "TLS with a client timed out"),
     }
 }
 

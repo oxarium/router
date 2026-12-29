@@ -18,7 +18,7 @@ use oxarium_router_testkit::routes::{DbSpec, Keys, new_password};
 const LOGINS: [&str; 2] = ["authenticator", "oxa_service"];
 const DATA_URI: &str = "urn:oxarium:service:data:0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
-async fn connect_raw<S>(
+pub async fn connect_raw<S>(
     stream: S,
     user: &str,
     password: Option<&str>,

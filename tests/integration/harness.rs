@@ -113,6 +113,7 @@ impl Env {
             ("OXARIUM_CONTROL_PLANE_URL", self.cp.url().as_str()),
             ("OXARIUM_IDENTITY_DIR", &dir.to_string_lossy()),
             ("OXARIUM_ROUTER_PG_LISTEN", "127.0.0.1:0"),
+            ("OXARIUM_ROUTER_PG_TLS_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_CONTROL_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_DATA_LISTEN", "127.0.0.1:0"),
             ("OXARIUM_ROUTER_HEALTH_LISTEN", "127.0.0.1:0"),
@@ -128,11 +129,15 @@ impl Env {
         let config = Config::from_env(&env).map_err(|e| e.to_string())?;
         let listeners = oxarium_router::Listeners::bind(&config).await.map_err(|e| e.to_string())?;
         let pg = listeners.pg.local_addr().map_err(|e| e.to_string())?;
+        let pg_tls = match listeners.pg_tls.as_ref().ok_or("no pg-tls listener")? {
+            Ok(listener) => listener.local_addr().map_err(|e| e.to_string())?,
+            Err(held) => *held,
+        };
         let control = listeners.control.local_addr().map_err(|e| e.to_string())?;
         let data = listeners.data.as_ref().ok_or("no data listener")?.local_addr().map_err(|e| e.to_string())?;
         let health = listeners.health_addr().map_err(|e| e.to_string())?;
         let router = oxarium_router::start(config, listeners);
-        let handle = RouterHandle { router, pg, control, data, health, service };
+        let handle = RouterHandle { router, pg, pg_tls, control, data, health, service };
         handle.wait_generation(self.cp.generation()).await?;
         Ok(handle)
     }
@@ -151,6 +156,7 @@ async fn setup_schema(pg: &PgContainer) -> Result<(), String> {
 pub struct RouterHandle {
     pub router: Arc<Router>,
     pub pg: SocketAddr,
+    pub pg_tls: SocketAddr,
     pub control: SocketAddr,
     pub data: SocketAddr,
     pub health: SocketAddr,

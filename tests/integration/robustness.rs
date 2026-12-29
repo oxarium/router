@@ -340,6 +340,7 @@ pub async fn reports_and_health(env: Arc<Env>) -> TestResult {
     ensure(report["server_connections"].as_u64().is_some_and(|n| n >= 1), format!("{report}"))?;
     ensure(report["wakes"]["count"].is_u64(), format!("{report}"))?;
     let all = env.cp.reports();
+    ensure(all.iter().any(|r| r["pg_tls"] == true), "no report says that the port with TLS is open")?;
     ensure(all.iter().all(|r| r["router_version"].is_string()), "router_version missing")?;
     let errors: u64 = all
         .iter()

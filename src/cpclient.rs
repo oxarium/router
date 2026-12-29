@@ -189,6 +189,8 @@ pub async fn run_routes(router: Arc<Router>) {
 #[derive(Serialize)]
 struct Report<'a> {
     router_version: &'a str,
+    /// The control plane gives out the port with TLS only where a router says that it is open.
+    pg_tls: bool,
     databases: Vec<DbReport>,
 }
 
@@ -313,7 +315,8 @@ pub async fn run_reports(router: Arc<Router>) {
             }
             taken.push((pool.clone(), wakes, errors, txns, queue, bytes, traffic));
         }
-        let report = Report { router_version: env!("CARGO_PKG_VERSION"), databases };
+        let pg_tls = router.pg_tls_open.load(Ordering::Relaxed);
+        let report = Report { router_version: env!("CARGO_PKG_VERSION"), pg_tls, databases };
         let body = match serde_json::to_vec(&report) {
             Ok(b) => b,
             Err(_) => continue,
